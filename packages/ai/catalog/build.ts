@@ -10,7 +10,7 @@ import type {
 	OpenAICompletionsCompat,
 } from "../src/types.ts";
 import type { ApiCompatDefaults, ChatModel, ProviderContext, ProviderDefinition } from "./define.ts";
-import { mergeThinking } from "./define.ts";
+import { DEFAULT_IMAGE_RESIZE, mergeThinking } from "./define.ts";
 import { applyClaudeFamilyRules } from "./families/anthropic.ts";
 import { applyDeepSeekCompatRules, applyDeepSeekFamilyRules } from "./families/deepseek.ts";
 import { applyOpenAiFamilyRules } from "./families/openai.ts";
@@ -23,16 +23,6 @@ export interface ProviderCatalog {
 	image: ImageModel<ImageApi>[];
 	classifier: ClassifierModel<ClassifierApi>[];
 }
-
-// Keep the generated default no less restrictive than coding-agent's historical
-// image preprocessing. Provider limits can narrow this profile, but unknown
-// providers retain the cache-safe 2000px / 4.5 MiB behavior.
-const DEFAULT_IMAGE_RESIZE = {
-	maxWidth: 2000,
-	maxHeight: 2000,
-	maxBytes: 4.5 * 1024 * 1024,
-	jpegQuality: 80,
-} as const;
 
 function modelKey(model: Pick<AnyModel, "provider" | "id">): string {
 	return `${model.provider}:${model.id}`;
