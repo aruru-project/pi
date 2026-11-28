@@ -69,6 +69,16 @@ export function mergeThinking(model: ChatModel, map: ThinkingLevelMap): void {
 	model.thinkingLevelMap = { ...model.thinkingLevelMap, ...map };
 }
 
+// Keep the generated default no less restrictive than coding-agent's historical
+// image preprocessing. Provider limits can narrow this profile, but unknown
+// providers retain the cache-safe 2000px / 4.5 MiB behavior.
+export const DEFAULT_IMAGE_RESIZE = {
+	maxWidth: 2000,
+	maxHeight: 2000,
+	maxBytes: 4.5 * 1024 * 1024,
+	jpegQuality: 80,
+} as const;
+
 /** Provider input limits for image-capable models. Limits the model already carries take precedence. */
 export function withInputLimits(model: ChatModel, limits: ModelInputLimits): void {
 	if (!model.input.includes("image")) return;

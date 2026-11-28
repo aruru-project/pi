@@ -3,6 +3,7 @@
 import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { googleAiPlanModels } from "../catalog/providers/google-ai-plan.ts";
 import {
 	createModelDataManifest,
 	groupProviderModelData,
@@ -45,7 +46,8 @@ export function hydrateModelCatalog(
 	const files: Record<string, string> = {};
 	const structure: ModelDataStructure = {};
 	for (const provider of readModelDataProviderIds(packageRoot)) {
-		const models = catalog[provider];
+		// The plan has no discovery endpoint and is not in the 1.6.1 pin. Only this provider is source-defined.
+		const models = provider === "google-ai-plan" ? googleAiPlanModels() : catalog[provider];
 		if (models === undefined) throw new Error(`Model catalog is missing provider: ${provider}`);
 		if (!Array.isArray(models) || models.length === 0) {
 			throw new Error(`Model catalog has no typed model list for provider: ${provider}`);
