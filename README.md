@@ -1,3 +1,12 @@
+# pi-dock · Alu Dock’s agent engine
+
+[Alu Dock](https://github.com/aruru-project/alu-dock) maintains this fork of [Pi](https://github.com/earendil-works/pi) for coding and its resident assistant. The two modes share model requests, session storage, retries and tool execution. Each Work runs in its own process. The assistant loads only explicitly enabled extensions, not a project’s coding environment.
+
+- **Use Alu Dock:** [install Dock](https://github.com/aruru-project/alu-dock#readme). Dock pins all engine packages to one [pi-dock release](https://github.com/aruru-project/pi/releases). The upstream installers below install Pi, not pi-dock.
+- **Work on the engine:** use [`dock/engine`](https://github.com/aruru-project/pi/tree/dock/engine) and [the build and release guide](DOCK.md). We keep `main` as an upstream mirror and bring fixes and features into the engine as needed.
+
+---
+
 <p align="center">
   <a href="https://pi.dev">
     <img alt="pi logo" src="https://pi.dev/logo-auto.svg" width="128">
@@ -10,7 +19,7 @@
 
 > New issues and PRs from new contributors are auto-closed by default. Maintainers review auto-closed issues daily. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
-# Pi
+# Upstream Pi
 
 Pi is a minimal, extensible agent harness that you can make your own.
 

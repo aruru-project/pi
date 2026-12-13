@@ -16,8 +16,6 @@
 import { readFileSync } from "node:fs";
 import { basename, dirname } from "node:path";
 import {
-	type AfterToolCallContext,
-	type AfterToolCallResult,
 	type Agent,
 	type AgentContext,
 	type AgentEvent,
@@ -25,8 +23,6 @@ import {
 	type AgentState,
 	type AgentTool,
 	type AgentToolCallOutcome,
-	type BeforeToolCallContext,
-	type BeforeToolCallResult,
 	type PrepareNextTurnContext,
 	runToolCall,
 	type StreamFn,
@@ -51,7 +47,6 @@ import {
 	getSupportedThinkingLevels,
 	isContextOverflow,
 	isRecoverableLength,
-	isRetryableAssistantError,
 	modelsAreEqual,
 	type RetryCallbacks,
 	resetApiProviders,
@@ -60,8 +55,6 @@ import {
 import { getThemeByName, theme } from "../modes/interactive/theme/theme.ts";
 import { stripFrontmatter } from "../utils/frontmatter.ts";
 import { processImage } from "../utils/image-process.ts";
-import { sleep } from "../utils/sleep.ts";
-import { normalizeToolResultImages } from "../utils/tool-result-images.ts";
 import { formatNoApiKeyFoundMessage, formatNoModelSelectedMessage } from "./auth-guidance.ts";
 import { type BashResult, executeBashWithOperations } from "./bash-executor.ts";
 import { generateBugReportSummary } from "./bug-report.ts";
@@ -122,6 +115,7 @@ import type { ModelRuntime } from "./model-runtime.ts";
 import { NestedToolCallRunner } from "./nested-tool-calls.ts";
 import { expandPromptTemplate, type PromptTemplate } from "./prompt-templates.ts";
 import type { ResourceExtensionPaths, ResourceLoader } from "./resource-loader.ts";
+import { appendSessionMessage } from "./session-agent.ts";
 import { exportSessionToJsonl } from "./session-export.ts";
 import {
 	type BranchSummaryEntry,
@@ -132,6 +126,8 @@ import {
 	SessionManager,
 	type SessionProjection,
 } from "./session-manager.ts";
+import { canRetryReply, SessionRetry, type SessionRetryEvent } from "./session-retry.ts";
+import { SessionToolHooks } from "./session-tool-hooks.ts";
 import {
 	applyToolModifiers,
 	type CacheWarmingMode,
@@ -232,8 +228,7 @@ export type AgentSessionEvent =
 			willRetry: boolean;
 			errorMessage?: string;
 	  }
-	| { type: "auto_retry_start"; attempt: number; maxAttempts: number; delayMs: number; errorMessage: string }
-	| { type: "auto_retry_end"; success: boolean; attempt: number; finalError?: string }
+	| SessionRetryEvent
 	| {
 			type: "summarization_retry_scheduled";
 			attempt: number;
@@ -474,8 +469,8 @@ export class AgentSession {
 	private _branchSummaryAbortController: AbortController | undefined = undefined;
 
 	// Retry state
-	private _retryAbortController: AbortController | undefined = undefined;
-	private _retryAttempt = 0;
+	private readonly _retry = new SessionRetry((event) => this._emit(event));
+	private readonly _toolHooks: SessionToolHooks;
 	/**
 	 * Failed response that the next request repeats, set by auto-retry and overflow recovery. The
 	 * retry is routed with it as `failed`, since the context no longer contains it.
@@ -582,7 +577,13 @@ export class AgentSession {
 		// Always subscribe to agent events for internal handling
 		// (session persistence, extensions, auto-compaction, retry logic)
 		this._unsubscribeAgent = this.agent.subscribe(this._handleAgentEvent);
-		this._installAgentToolHooks();
+		this._toolHooks = new SessionToolHooks(
+			"coding",
+			this.agent,
+			this.settingsManager,
+			() => this._extensionRunner,
+			() => this._limitsModel(),
+		);
 		this._installAgentNextTurnRefresh();
 		this._installAgentRequestProjection();
 		this._installAgentBoundaryHooks();
@@ -741,88 +742,6 @@ export class AgentSession {
 	}
 
 	/**
-	 * Install tool hooks once on the Agent instance.
-	 *
-	 * The callbacks read `this._extensionRunner` at execution time, so extension reload swaps in the
-	 * new runner without reinstalling hooks. Extension-specific tool wrappers are still used to adapt
-	 * registered tool execution to the extension context. Tool call and tool result interception now
-	 * happens here instead of in wrappers.
-	 */
-	private _installAgentToolHooks(): void {
-		this.agent.beforeToolCall = (context) => this._beforeToolCall(context);
-		this.agent.afterToolCall = (context) => this._afterToolCall(context);
-	}
-
-	/** `tool_call` handlers. `parentToolCallId` is set for calls another tool made. */
-	private async _beforeToolCall(
-		{ toolCall, args }: BeforeToolCallContext,
-		parentToolCallId?: string,
-	): Promise<BeforeToolCallResult | undefined> {
-		const runner = this._extensionRunner;
-		if (!runner.hasHandlers("tool_call")) {
-			return undefined;
-		}
-
-		try {
-			return await runner.emitToolCall({
-				type: "tool_call",
-				toolName: toolCall.name,
-				toolCallId: toolCall.id,
-				...(parentToolCallId ? { parentToolCallId } : {}),
-				input: args as Record<string, unknown>,
-			});
-		} catch (err) {
-			if (err instanceof Error) {
-				throw err;
-			}
-			throw new Error(`Extension failed, blocking execution: ${String(err)}`);
-		}
-	}
-
-	/** `tool_result` handlers and image normalization. `parentToolCallId` is set for calls another tool made. */
-	private async _afterToolCall(
-		{ toolCall, args, result, isError }: AfterToolCallContext,
-		parentToolCallId?: string,
-	): Promise<AfterToolCallResult | undefined> {
-		const runner = this._extensionRunner;
-		const hookResult = runner.hasHandlers("tool_result")
-			? await runner.emitToolResult({
-					type: "tool_result",
-					toolName: toolCall.name,
-					toolCallId: toolCall.id,
-					...(parentToolCallId ? { parentToolCallId } : {}),
-					input: args as Record<string, unknown>,
-					content: result.content,
-					details: result.details,
-					...(result.structuredContent === undefined ? {} : { structuredContent: result.structuredContent }),
-					isError,
-					usage: result.usage,
-				})
-			: undefined;
-
-		const content = hookResult?.content ?? result.content ?? [];
-		// Runs after the extension hook so images injected or replaced by extensions are normalized too.
-		const resizeOptions = this._limitsModel()?.inputLimits?.images?.resize;
-		const normalizedContent = await normalizeToolResultImages(content, {
-			autoResizeImages: this.settingsManager.getImageAutoResize(),
-			...(resizeOptions ? { resizeOptions } : {}),
-		});
-
-		if (!hookResult && normalizedContent === content) {
-			return undefined;
-		}
-
-		// The hook result already dropped structured content that replaced content no longer matches.
-		return {
-			content: normalizedContent,
-			details: hookResult?.details,
-			structuredContent: hookResult ? hookResult.structuredContent : result.structuredContent,
-			isError: hookResult?.isError ?? isError,
-			usage: hookResult?.usage,
-		};
-	}
-
-	/**
 	 * Run a call that the tool call `parentToolCallId` made through `ctx.executeTool()`. It goes
 	 * through the agent's tool pipeline with the session's hooks, against the callable tools.
 	 */
@@ -848,8 +767,8 @@ export class AgentSession {
 					tools: this._getCallableTools(),
 					assistantMessage,
 					context: { messages: this.agent.state.messages, tools: this.agent.state.tools },
-					beforeToolCall: (context) => this._beforeToolCall(context, parentId),
-					afterToolCall: (context) => this._afterToolCall(context, parentId),
+					beforeToolCall: (context) => this._toolHooks.before(context, parentId),
+					afterToolCall: (context) => this._toolHooks.after(context, parentId),
 					signal,
 					onUpdate,
 				});
@@ -1249,25 +1168,7 @@ export class AgentSession {
 
 		// Handle session persistence
 		if (event.type === "message_end") {
-			let entryId: string | undefined;
-			// Check if this is a custom message from extensions
-			if (event.message.role === "custom") {
-				// Persist as CustomMessageEntry
-				entryId = this.sessionManager.appendCustomMessageEntry(
-					event.message.customType,
-					event.message.content,
-					event.message.display,
-					event.message.details,
-				);
-			} else if (
-				event.message.role === "system" ||
-				event.message.role === "user" ||
-				event.message.role === "assistant" ||
-				event.message.role === "toolResult"
-			) {
-				// Regular LLM message - persist as SessionMessageEntry
-				entryId = this.sessionManager.appendMessage(event.message);
-			}
+			const entryId = appendSessionMessage(this.sessionManager, event.message);
 			if (entryId) this._entryIdsByMessage.set(event.message, entryId);
 			// Other message types (bashExecution, compactionSummary, branchSummary) are persisted elsewhere
 
@@ -1280,14 +1181,7 @@ export class AgentSession {
 
 				// Reset retry counter immediately on successful assistant response
 				// This prevents accumulation across multiple LLM calls within a turn
-				if (assistantMsg.stopReason !== "error" && this._retryAttempt > 0) {
-					this._emit({
-						type: "auto_retry_end",
-						success: true,
-						attempt: this._retryAttempt,
-					});
-					this._retryAttempt = 0;
-				}
+				if (assistantMsg.stopReason !== "error") this._retry.end(true);
 			}
 		}
 
@@ -1304,7 +1198,7 @@ export class AgentSession {
 	private _willRetryAfterAgentEnd(event: Extract<AgentEvent, { type: "agent_end" }>): boolean {
 		if (this._agentRunAbortRequested) return false;
 		const settings = this.settingsManager.getRetrySettings();
-		if (!settings.enabled || this._retryAttempt >= settings.maxRetries) {
+		if (!settings.enabled || this._retry.attempt >= settings.maxRetries) {
 			return false;
 		}
 
@@ -1596,7 +1490,7 @@ export class AgentSession {
 
 	/** Current retry attempt (0 if not retrying) */
 	get retryAttempt(): number {
-		return this._retryAttempt;
+		return this._retry.attempt;
 	}
 
 	/**
@@ -2030,7 +1924,7 @@ export class AgentSession {
 				await this.agent.continue();
 			}
 		} finally {
-			if (this._agentRunAbortRequested) this._finishCancelledRetry();
+			if (this._agentRunAbortRequested) this._retry.cancelled();
 			this._failedResponse = undefined;
 			this._runSystemPromptOptions = undefined;
 			this._flushPendingBashMessages();
@@ -2102,30 +1996,22 @@ export class AgentSession {
 		const message = this._lastAssistantMessage;
 		this._lastAssistantMessage = undefined;
 		if (this._agentRunAbortRequested) {
-			this._finishCancelledRetry();
+			this._retry.cancelled();
 			return false;
 		}
 		if (!message) return this.agent.hasQueuedMessages();
 
 		if (this._isRetryableError(message) && (await this._prepareRetry(message))) {
-			if (this._agentRunAbortRequested) this._finishCancelledRetry();
+			if (this._agentRunAbortRequested) this._retry.cancelled();
 			this._failedResponse = message;
 			return !this._agentRunAbortRequested;
 		}
 		if (this._agentRunAbortRequested) {
-			this._finishCancelledRetry();
+			this._retry.cancelled();
 			return false;
 		}
 
-		if (message.stopReason === "error" && this._retryAttempt > 0) {
-			this._emit({
-				type: "auto_retry_end",
-				success: false,
-				attempt: this._retryAttempt,
-				finalError: message.errorMessage,
-			});
-			this._retryAttempt = 0;
-		}
+		if (message.stopReason === "error") this._retry.end(false, message.errorMessage);
 
 		if (await this._checkCompaction(message)) {
 			return !this._agentRunAbortRequested;
@@ -3973,9 +3859,7 @@ export class AgentSession {
 	 * Context overflow errors are NOT retryable (handled by compaction instead).
 	 */
 	private _isRetryableError(message: AssistantMessage): boolean {
-		// Context overflow is handled by compaction, not retry.
-		if (isContextOverflow(message, (this._modelForMessage(message) ?? this.model)?.contextWindow ?? 0)) return false;
-		return isRetryableAssistantError(message);
+		return canRetryReply(message, (this._modelForMessage(message) ?? this.model)?.contextWindow ?? 0);
 	}
 
 	/**
@@ -4009,74 +3893,27 @@ export class AgentSession {
 		};
 	}
 
-	private _finishCancelledRetry(): void {
-		if (this._retryAttempt === 0) return;
-		const attempt = this._retryAttempt;
-		this._retryAttempt = 0;
-		this._emit({
-			type: "auto_retry_end",
-			success: false,
-			attempt,
-			finalError: "Retry cancelled",
-		});
-	}
-
-	/**
-	 * Prepare a retryable error for continuation with exponential backoff.
-	 * @returns true if the caller should continue the agent, false otherwise
-	 */
 	private async _prepareRetry(message: AssistantMessage): Promise<boolean> {
 		const settings = this.settingsManager.getRetrySettings();
-		if (!settings.enabled) {
-			return false;
-		}
-
-		this._retryAttempt++;
-
-		if (this._retryAttempt > settings.maxRetries) {
-			// Preserve the completed attempt count so post-run handling can emit the final failure.
-			this._retryAttempt--;
-			return false;
-		}
-
-		const delayMs = retryDelayMs(settings, this._retryAttempt);
-
-		this._emit({
-			type: "auto_retry_start",
-			attempt: this._retryAttempt,
-			maxAttempts: settings.maxRetries,
-			delayMs,
-			errorMessage: message.errorMessage || "Unknown error",
-		});
-
-		// Keep the failed attempt in raw history while durably omitting it from model projection.
-		this._omitRecoveryAttempt(message);
-
-		// Wait with exponential backoff (abortable)
-		this._retryAbortController = new AbortController();
-		try {
-			await sleep(delayMs, this._retryAbortController.signal);
-		} catch {
-			// Aborted during sleep - emit end event so UI can clean up
-			this._finishCancelledRetry();
-			return false;
-		} finally {
-			this._retryAbortController = undefined;
-		}
-
-		return true;
+		if (!settings.enabled) return false;
+		return this._retry.prepare(
+			message,
+			settings.maxRetries,
+			retryDelayMs(settings, this._retry.attempt + 1),
+			(failed) => this._omitRecoveryAttempt(failed),
+		);
 	}
 
 	/**
 	 * Cancel in-progress retry.
 	 */
 	abortRetry(): void {
-		this._retryAbortController?.abort();
+		this._retry.abort();
 	}
 
 	/** Whether auto-retry is currently in progress */
 	get isRetrying(): boolean {
-		return this._retryAbortController !== undefined;
+		return this._retry.waiting;
 	}
 
 	/** Whether auto-retry is enabled */

@@ -100,6 +100,11 @@ describe("issue #11520 SDK summary OAuth auth", () => {
 			modelRuntime,
 			settingsManager: SettingsManager.inMemory(),
 			sessionManager,
+			// An embedding host can set a request tier without replacing the runtime-owned stream.
+			wrapPayload: (previous) => async (payload, model) => ({
+				body: (await previous?.(payload, model)) ?? payload,
+				service_tier: "priority",
+			}),
 			resourceLoader: createTestResourceLoader(),
 		});
 		try {
@@ -113,6 +118,7 @@ describe("issue #11520 SDK summary OAuth auth", () => {
 			expect(result.summaryEntry?.summary).toContain("branch summary text");
 			expect(requests).toHaveLength(1);
 			expect(requests[0].apiKey).toBe("oauth-access");
+			expect(await requests[0].onPayload?.({}, model)).toEqual({ body: {}, service_tier: "priority" });
 			expect(authOverrides.length).toBeGreaterThan(0);
 			expect(authOverrides.every((apiKey) => apiKey === undefined)).toBe(true);
 		} finally {

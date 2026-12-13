@@ -24,6 +24,17 @@ export {
 	parseSkillBlock,
 	type SessionStats,
 } from "./core/agent-session.ts";
+export {
+	DOCK_NOTE_TYPE as ASSISTANT_DOCK_NOTE,
+	HandoffError,
+	STATUS_NOTE_TYPE as ASSISTANT_STATUS_NOTE,
+} from "./core/assistant-handoff.ts";
+export {
+	AssistantSession,
+	type AssistantSessionEvent,
+	type AssistantSessionOptions,
+} from "./core/assistant-session.ts";
+export type { AssistantToolModules } from "./core/assistant-tools.ts";
 export { readStoredCredential } from "./core/auth-storage.ts";
 export type { CacheWarmingDecision, CacheWarmingStatus } from "./core/cache-warmer.ts";
 // Compaction
