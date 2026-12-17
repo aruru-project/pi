@@ -287,6 +287,8 @@ describe("AgentSession concurrent prompt guard", () => {
 
 		await session.abort();
 		await firstPrompt.catch(() => {});
+		// The stop receipt no longer waits for the queued request to finish.
+		await session.waitForIdle();
 
 		expect(sawSteeringMessage).toBe(true);
 		expect(steeringSignal?.aborted).toBe(false);

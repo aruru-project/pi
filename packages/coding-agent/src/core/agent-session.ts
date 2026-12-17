@@ -1193,6 +1193,9 @@ export class AgentSession {
 		// Emit to extensions first, then notify public listeners.
 		await this._emitExtensionEvent(event);
 		if (event.type === "agent_end") {
+			// A stop during tool execution records a final aborted message for the same
+			// request. Keep its selection until that message, or a new request, arrives.
+			this._selectionAtRequest = undefined;
 			if (this.agent.signal?.aborted) this._agentRunAbortRequested = true;
 			if (event.endedByHook) this._lastRunResult = "endedByHook";
 			this._emit({ type: "agent_end", messages: event.messages, willRetry: this._willRetryAfterAgentEnd(event) });
@@ -1221,7 +1224,6 @@ export class AgentSession {
 				) {
 					this.sessionManager.appendModelChange(selected.provider, selected.id);
 				}
-				this._selectionAtRequest = undefined;
 				if (assistantMsg.stopReason !== "error" && assistantMsg.stopReason !== "length") {
 					this._overflowRecoveryAttempted = false;
 				}
@@ -2659,7 +2661,15 @@ export class AgentSession {
 			this.isIdle &&
 			this.agent.hasQueuedMessages((m) => m.role === "user")
 		) {
-			await this._startRun("queue");
+			// A queued task can wait for hours. Its lifetime does not belong to this abort.
+			const runner = this._extensionRunner;
+			void this._startRun("queue").catch((error: unknown) => {
+				runner.emitError({
+					extensionPath: "<runtime>",
+					event: "send_user_message",
+					error: error instanceof Error ? error.message : String(error),
+				});
+			});
 		}
 	}
 

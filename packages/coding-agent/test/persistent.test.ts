@@ -52,7 +52,7 @@ function text(request: Request): string {
 
 const requests: Request[] = [];
 const aboveThreshold = { input_tokens: 183600, output_tokens: 17, total_tokens: 183617 };
-type Reply = "done" | "curr_time" | "sleep" | "short" | "error" | "overloaded";
+type Reply = "done" | "curr_time" | "sleep" | "short" | "ordinarySleep" | "error" | "overloaded";
 const replies: (Reply | { reply: Reply; usage: typeof aboveThreshold })[] = [];
 let dir: string;
 let runtime: ModelRuntime;
@@ -79,8 +79,8 @@ class Socket extends EventTarget {
 					}
 				: {
 						type: "function_call",
-						namespace: "clock",
-						name: reply === "short" ? "sleep" : reply,
+						namespace: reply === "ordinarySleep" ? undefined : "clock",
+						name: reply === "short" || reply === "ordinarySleep" ? "sleep" : reply,
 						id: `fc_${n}`,
 						call_id: `call_${n}`,
 						arguments:
@@ -323,6 +323,41 @@ it("resumes the latest explicit model even if the old reply finished after switc
 	expect(restored.persistent.status?.enabled).toBe(true);
 });
 
+it("reopens on the selected model with persistent mode enabled after stopping an older model's tool", async () => {
+	const other = { ...model, id: "gpt-6.2-astra" };
+	runtime.registerProvider(model.provider, { api: model.api, baseUrl: model.baseUrl, models: [model, other] });
+	const session = await coding(SessionManager.create(dir, dir), ["sleep"]);
+	await session.setModel(other);
+	const started = Promise.withResolvers<void>();
+	extension.mockImplementationOnce(async () => {
+		started.resolve();
+		await new Promise<void>((resolve) =>
+			session.agent.signal?.addEventListener("abort", () => resolve(), { once: true }),
+		);
+		throw new Error("Operation aborted");
+	});
+	replies.push("ordinarySleep");
+	const run = session.prompt("Wait for the operation");
+	await started.promise;
+	await session.setModel(model);
+	session.persistent.set(true);
+	session.clearQueue();
+	await session.abort();
+	await run;
+
+	expect(session.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "aborted" });
+	const { session: restored } = await createAgentSession({
+		cwd: dir,
+		agentDir: dir,
+		modelRuntime: runtime,
+		settingsManager: settings,
+		sessionManager: SessionManager.open(session.sessionFile!, dir),
+	});
+	sessions.push(restored);
+	expect(restored.model?.id).toBe(model.id);
+	expect(restored.persistent.status?.enabled).toBe(true);
+});
+
 it("renews after twelve hours and releases the wait and per-turn budget on abort and on failure", async () => {
 	const session = await coding();
 	vi.spyOn(Date, "now").mockReturnValue(Date.parse("2026-10-01T08:00:00Z"));
@@ -397,16 +432,27 @@ it("stopping a wait with a pending user follow-up starts only that task with a f
 	session.subscribe((event) => {
 		if (event.type === "agent_settled") settled.push(event.aborted);
 	});
-	replies.push("sleep");
+	replies.push("sleep", "sleep");
 	const run = session.prompt("Monitor the job");
 	await vi.waitFor(() => expect(session.persistent.status?.waitingUntil).toBeDefined());
 	await session.followUp("Read the new report");
 	vi.mocked(Date.now).mockReturnValue(Date.parse("2026-10-01T09:00:00Z"));
-	await session.abort();
+	const stopped = session.abort();
 	await run;
+	await vi.waitFor(() => expect(session.persistent.status?.waitingUntil).toBe("2026-10-01T21:00:00.000Z"));
+	try {
+		// The stop receipt belongs to the first task, not the new twelve-hour wait.
+		expect(await Promise.race([stopped, Promise.resolve("still waiting")])).toBeUndefined();
+		expect(settled).toEqual([true]);
+		expect(requests.slice(1).map(text)).toEqual([expect.stringContaining("Read the new report")]);
+		expect(text(requests[1])).toContain("2026-10-02 09:00:00 UTC");
+	} finally {
+		await session.steer("The report is ready");
+		await session.waitForIdle();
+		await stopped;
+	}
+	expect(text(requests[2])).toContain("The report is ready");
 	expect(settled).toEqual([true, false]);
-	expect(requests.slice(1).map(text)).toEqual([expect.stringContaining("Read the new report")]);
-	expect(text(requests[1])).toContain("2026-10-02 09:00:00 UTC");
 });
 
 it("taking back steering as a wait enters compaction keeps the draft out of history", async () => {
