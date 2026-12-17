@@ -15,6 +15,7 @@ import {
 	type SystemMessage,
 	type ToolResultMessage,
 	type ToolStateChanges,
+	toolCallLabel,
 	toToolDeclaration,
 	validateToolArguments,
 } from "@earendil-works/pi-ai";
@@ -500,7 +501,7 @@ async function failToolCallsFromTruncatedMessage(
 		await emit({
 			type: "tool_execution_start",
 			toolCallId: toolCall.id,
-			toolName: toolCall.name,
+			toolName: toolCallLabel(toolCall),
 			args: toolCall.arguments,
 		});
 		const finalized: FinalizedToolCallOutcome = {
@@ -564,7 +565,7 @@ async function executeToolCallsSequential(
 		await emit({
 			type: "tool_execution_start",
 			toolCallId: toolCall.id,
-			toolName: toolCall.name,
+			toolName: toolCallLabel(toolCall),
 			args: toolCall.arguments,
 		});
 
@@ -615,7 +616,7 @@ async function executeToolCallsParallel(
 		await emit({
 			type: "tool_execution_start",
 			toolCallId: toolCall.id,
-			toolName: toolCall.name,
+			toolName: toolCallLabel(toolCall),
 			args: toolCall.arguments,
 		});
 
@@ -795,7 +796,7 @@ function emitToolExecutionUpdate(toolCall: AgentToolCall, emit: AgentEventSink):
 		emit({
 			type: "tool_execution_update",
 			toolCallId: toolCall.id,
-			toolName: toolCall.name,
+			toolName: toolCallLabel(toolCall),
 			args: toolCall.arguments,
 			partialResult,
 		});
@@ -935,7 +936,7 @@ async function emitToolExecutionEnd(finalized: FinalizedToolCallOutcome, emit: A
 	await emit({
 		type: "tool_execution_end",
 		toolCallId: finalized.toolCall.id,
-		toolName: finalized.toolCall.name,
+		toolName: toolCallLabel(finalized.toolCall),
 		result: finalized.result,
 		isError: finalized.isError,
 		...(finalized.durationMs === undefined ? {} : { durationMs: finalized.durationMs }),

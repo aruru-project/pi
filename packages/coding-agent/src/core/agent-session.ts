@@ -401,7 +401,7 @@ export interface TreeNavigationTarget {
 }
 
 /**
- * Resolve where the leaf moves when navigating the tree to an entry. A user or custom message
+ * Resolve where the leaf moves when navigating the tree to an entry. A user or editable custom message
  * moves the leaf to its parent and returns its text for the editor; any other entry becomes the leaf.
  */
 export function resolveTreeNavigationTarget(entry: SessionEntry): TreeNavigationTarget {
@@ -409,6 +409,13 @@ export function resolveTreeNavigationTarget(entry: SessionEntry): TreeNavigation
 		return { newLeafId: entry.parentId, editorText: contentText(entry.message.content, "") };
 	}
 	if (entry.type === "custom_message") {
+		// Incoming Work messages are conversation history, never an editable user draft.
+		if (
+			entry.customType === "dock-work-message" ||
+			entry.customType === "dock-tools-watch" ||
+			entry.customType === "dock-work-wake"
+		)
+			return { newLeafId: entry.id };
 		return { newLeafId: entry.parentId, editorText: contentText(entry.content, "") };
 	}
 	return { newLeafId: entry.id };
@@ -489,6 +496,7 @@ export class AgentSession {
 	private readonly _entryIdsByMessage = new WeakMap<object, string>();
 	private readonly _boundaryDispatchedMessages = new WeakSet<object>();
 	private _lastAssistantMessage: AssistantMessage | undefined;
+	private _selectionAtRequest?: Model<string>;
 	private _lastActivityOutcome: AgentActivityOutcome = "completed";
 	private _isBeforeSettle = false;
 	private _abortDuringBeforeSettle = false;
@@ -813,6 +821,7 @@ export class AgentSession {
 	private _installAgentRequestProjection(): void {
 		const previousPrepareRequest = this.agent.prepareRequest;
 		this.agent.prepareRequest = async (request, signal) => {
+			this._selectionAtRequest = this.model;
 			const failed = this._failedResponse;
 			this._failedResponse = undefined;
 			const prepare = async () => {
@@ -1189,6 +1198,18 @@ export class AgentSession {
 			if (event.message.role === "assistant") {
 				const assistantMsg = event.message as AssistantMessage;
 				this._lastAssistantMessage = assistantMsg;
+				// A late reply records its own physical model. Keep a selection made after
+				// the request ahead of it on resume, without pinning ordinary routed replies.
+				const selected = this.model;
+				if (
+					selected &&
+					this._selectionAtRequest &&
+					!modelsAreEqual(selected, this._selectionAtRequest) &&
+					(selected.id !== assistantMsg.model || selected.provider !== assistantMsg.provider)
+				) {
+					this.sessionManager.appendModelChange(selected.provider, selected.id);
+				}
+				this._selectionAtRequest = undefined;
 				if (assistantMsg.stopReason !== "error" && assistantMsg.stopReason !== "length") {
 					this._overflowRecoveryAttempted = false;
 				}

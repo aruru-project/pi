@@ -18,7 +18,7 @@ export interface PersistentStatus {
 	waitingUntil?: string;
 }
 
-type Selection = Pick<Model<Api>, "provider" | "id" | "api">;
+type Selection = Pick<Model<Api>, "provider" | "id" | "api" | "baseUrl">;
 
 /** Only expose the mode for a verified model and transport, never by a model's display name. */
 export function getPersistentCapability(model: Selection | undefined): { overridesThinking: boolean } | undefined {
@@ -123,6 +123,11 @@ export class PersistentSession {
 					signal?.throwIfAborted();
 					// Keep the snapshot of this inference if the user changes their selection
 					// while auth or a payload hook is awaiting. Only the next one switches.
+					// Authentication may supply a different endpoint after model selection.
+					if (!getPersistentCapability(model)) {
+						if (active === this.active) this.set(false);
+						throw new Error("实际使用的模型通道不支持持续模式，已关闭。请检查模型设置。");
+					}
 					const before = active.deadline;
 					const rendered = active.request(body, model);
 					if (active === this.active && active.deadline !== before) this.onChange?.();
@@ -289,7 +294,6 @@ class PersistentWindow {
 		// An extension can rewrite the raw provider request. Don't silently fall back
 		// to ordinary thinking, or give any provider tools ownership of our namespace.
 		if (
-			!getPersistentCapability(model) ||
 			!record(body) ||
 			body.model !== model.id ||
 			!Array.isArray(body.input) ||

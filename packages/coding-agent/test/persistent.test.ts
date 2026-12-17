@@ -21,7 +21,7 @@ const model: Model<"openai-codex-responses"> = {
 	provider: "openai-codex",
 	api: "openai-codex-responses",
 	name: "Astra",
-	baseUrl: "https://codex.invalid",
+	baseUrl: "https://chatgpt.com/backend-api",
 	reasoning: true,
 	input: ["text"],
 	cost: { input: 1, output: 1, cacheRead: 0, cacheWrite: 1 },
@@ -178,6 +178,10 @@ it("starts with its own clock even in an empty loadout, wakes on steering and co
 	session.persistent.set(true);
 	replies.push("curr_time", "sleep", "done");
 	const notices: string[] = [];
+	const tools: string[] = [];
+	session.subscribe((event) => {
+		if (event.type === "tool_execution_start") tools.push(event.toolName);
+	});
 	session.persistent.onChange = () => notices.push(session.persistent.status?.waitingUntil ?? "awake");
 	const run = session.prompt("Watch this job");
 	await vi.waitFor(() => expect(notices.at(-1)).toBe("2026-10-01T20:00:00.000Z"));
@@ -194,6 +198,7 @@ it("starts with its own clock even in an empty loadout, wakes on steering and co
 	vi.mocked(Date.now).mockReturnValue(Date.parse("2026-10-01T08:01:00Z"));
 	await session.steer("Change direction");
 	await run;
+	expect(tools).toEqual(["clock.curr_time", "clock.sleep"]);
 	expect(requests[2].previous_response_id).toBe("resp_2");
 	expect(requests[2].input[0].output).toContain("interrupted");
 	expect(text(requests[2])).toContain("Change direction");
@@ -255,6 +260,60 @@ it("restores the switch before any prompt, not in a copied conversation or after
 	expect(getPersistentCapability({ ...model, provider: "another" })).toBeUndefined();
 });
 
+it("does not reuse a relay's connection or private Codex inputs after changing routes", async () => {
+	const urls: string[] = [];
+	const relay = { ...model, baseUrl: "https://relay.invalid" };
+	vi.stubGlobal(
+		"WebSocket",
+		class extends Socket {
+			constructor(url: string) {
+				super();
+				urls.push(url);
+			}
+		},
+	);
+	const session = await coding();
+	await session.setModel(relay);
+	await session.prompt("First");
+	await session.setModel(model);
+	session.persistent.set(true);
+	await session.prompt("Second");
+	expect(urls).toEqual(["wss://relay.invalid/codex/responses", "wss://chatgpt.com/backend-api/codex/responses"]);
+	expect(requests[1].previous_response_id).toBeUndefined();
+	await session.setModel(relay);
+	expect(session.persistent.status).toBeUndefined();
+	expect(() => session.persistent.set(true)).toThrow();
+});
+
+it("resumes the latest explicit model even if the old reply finished after switching", async () => {
+	const other = { ...model, id: "gpt-6.2-astra" };
+	runtime.registerProvider(model.provider, { api: model.api, baseUrl: model.baseUrl, models: [model, other] });
+	const session = await coding(SessionManager.create(dir, dir));
+	await session.setModel(other);
+	const sent = Promise.withResolvers<() => void>();
+	const send = vi.spyOn(Socket.prototype, "send").mockImplementationOnce(function (this: Socket, body: string) {
+		sent.resolve(() => this.send(body));
+	});
+	const run = session.prompt("Wait for this reply");
+	const answer = await sent.promise;
+	send.mockRestore();
+	await session.setModel(model);
+	session.persistent.set(true);
+	answer();
+	await run;
+	expect(session.messages.at(-1)).toMatchObject({ role: "assistant", model: other.id });
+	const { session: restored } = await createAgentSession({
+		cwd: dir,
+		agentDir: dir,
+		modelRuntime: runtime,
+		settingsManager: settings,
+		sessionManager: SessionManager.open(session.sessionFile!, dir),
+	});
+	sessions.push(restored);
+	expect(restored.model?.id).toBe(model.id);
+	expect(restored.persistent.status?.enabled).toBe(true);
+});
+
 it("renews after twelve hours and releases the wait and per-turn budget on abort and on failure", async () => {
 	const session = await coding();
 	vi.spyOn(Date, "now").mockReturnValue(Date.parse("2026-10-01T08:00:00Z"));
@@ -277,6 +336,17 @@ it("renews after twelve hours and releases the wait and per-turn budget on abort
 	await session.prompt("Fail now");
 	expect(session.messages.at(-1)).toMatchObject({ stopReason: "error" });
 	expect(session.persistent.status).toEqual({ enabled: true, overridesThinking: true });
+});
+
+it("navigating to a Work message does not offer to resend it as the owner's words", async () => {
+	const manager = SessionManager.inMemory(dir);
+	const session = await coding(manager);
+	for (const type of ["dock-work-message", "dock-tools-watch"]) {
+		const incoming = manager.appendCustomMessageEntry(type, "Secret reviewer text", true);
+		manager.appendCustomEntry("later");
+		expect((await session.navigateTree(incoming)).editorText).toBeUndefined();
+		expect(manager.getLeafId()).toBe(incoming);
+	}
 });
 
 it("compaction summarizes the ordinary conversation and the next request gets a fresh budget", async () => {
@@ -321,10 +391,28 @@ it("the resident assistant can wake on a Work arrival and turn off during a wait
 	await vi.waitFor(() => expect(session.persistent.status?.waitingUntil).toBeDefined());
 	expect(requests[0].reasoning.effort).toBe("disabled");
 	session.arrive(
-		{ role: "custom", customType: "work", display: false, content: "Work update", timestamp: Date.now() },
+		{
+			role: "custom",
+			customType: "dock-work-message",
+			display: true,
+			content: "Work update",
+			details: {
+				kind: "result",
+				from: { relation: "child", id: "child", name: "Reviewer" },
+				recipient: "assistant",
+			},
+			timestamp: Date.now(),
+		},
 		"work",
 	);
 	await vi.waitFor(() => expect(text(requests[1])).toContain("Work update"));
+	expect(requests[1].input).toContainEqual(
+		expect.objectContaining({
+			type: "agent_message",
+			author: "/root/child",
+			recipient: "/root/assistant",
+		}),
+	);
 	await vi.waitFor(() => expect(session.persistent.status?.waitingUntil).toBeDefined());
 	session.persistent.set(false);
 	await run;

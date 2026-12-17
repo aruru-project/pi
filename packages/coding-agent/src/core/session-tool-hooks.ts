@@ -6,7 +6,7 @@ import type {
 	BeforeToolCallContext,
 	BeforeToolCallResult,
 } from "@earendil-works/pi-agent-core";
-import type { Api, Model } from "@earendil-works/pi-ai";
+import { type Api, type Model, toolCallLabel } from "@earendil-works/pi-ai";
 import { normalizeToolResultImages } from "../utils/tool-result-images.ts";
 import type { ExtensionRunner } from "./extensions/index.ts";
 import type { SettingsManager } from "./settings-manager.ts";
@@ -45,7 +45,7 @@ export class SessionToolHooks {
 		try {
 			return await runner.emitToolCall({
 				type: "tool_call",
-				toolName: toolCall.name,
+				toolName: toolCallLabel(toolCall),
 				toolCallId: toolCall.id,
 				...(parentToolCallId ? { parentToolCallId } : {}),
 				input: args as Record<string, unknown>,
@@ -69,7 +69,7 @@ export class SessionToolHooks {
 		const hookResult = runner?.hasHandlers("tool_result")
 			? await runner.emitToolResult({
 					type: "tool_result",
-					toolName: toolCall.name,
+					toolName: toolCallLabel(toolCall),
 					toolCallId: toolCall.id,
 					...(parentToolCallId ? { parentToolCallId } : {}),
 					input: args as Record<string, unknown>,

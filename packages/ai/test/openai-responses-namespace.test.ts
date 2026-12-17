@@ -140,6 +140,11 @@ describe("OpenAI Responses agent mail", () => {
 			{ type: "agent_message", author: "/root/a", recipient: "/root/b", content },
 			{ role: "user", content },
 		]);
+		const relay = { ...direct, baseUrl: "https://relay.invalid/backend-api" };
+		expect(convertResponsesMessages(relay, context, new Set())).toEqual([
+			{ role: "user", content },
+			{ role: "user", content },
+		]);
 		expect(convertResponsesMessages({ ...direct, provider: "openai-sub" }, context, new Set())).toEqual([
 			{ role: "user", content },
 			{ role: "user", content },
@@ -148,6 +153,23 @@ describe("OpenAI Responses agent mail", () => {
 });
 
 describe("OpenAI Responses tool-call namespaces", () => {
+	it("replays clock calls and results as functions alongside an unrelated grammar tool named sleep", () => {
+		const reply = createOutput();
+		reply.content.push(
+			{ type: "toolCall", id: "one|fc_one", name: "sleep", namespace: "clock", arguments: { duration_ms: 5 } },
+			{ type: "toolCall", id: "two|ctc_two", name: "sleep", arguments: { input: "other" } },
+		);
+		const replayed = convertResponsesMessages(model, normalizeContext({ messages: [reply] }), new Set(["openai"]), {
+			grammarToolInputProperties: new Map([["sleep", "input"]]),
+		});
+		expect(replayed).toMatchObject([
+			{ type: "function_call", call_id: "one", namespace: "clock", name: "sleep" },
+			{ type: "custom_tool_call", call_id: "two", input: "other" },
+			{ type: "function_call_output", call_id: "one" },
+			{ type: "custom_tool_call_output", call_id: "two" },
+		]);
+	});
+
 	it("round-trips a function namespace received only on output_item.done", async () => {
 		const output = createOutput();
 		await processResponsesStream(createFunctionCallEvents(), output, new AssistantMessageEventStream(), model);

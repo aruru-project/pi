@@ -3,7 +3,7 @@
  */
 
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import { contentText, type Message } from "@earendil-works/pi-ai";
+import { contentText, type Message, toolCallLabel } from "@earendil-works/pi-ai";
 import { sliceHead } from "../tools/truncate.ts";
 
 // ============================================================================
@@ -120,15 +120,17 @@ function truncateForSummary(text: string, maxChars: number): string {
  */
 export function serializeConversation(messages: Message[]): string {
 	const parts: string[] = [];
+	// A transcript heading is only valid at the beginning of an entry. This includes
+	// messages quoted by tool outputs (e.g. wait) and context (e.g. a watch notice).
+	const quote = (text: string) => text.replace(/\r\n?|[\n\u2028\u2029]/gu, "\n│ ");
 
 	for (const msg of messages) {
 		if (msg.role === "user") {
 			const content = contentText(msg.content, "");
 			if (!content) continue;
-			// Quote every line so mail cannot add a second speaker to the transcript.
-			if (msg.origin?.type === "agent") parts.push(`[Agent message]: ${JSON.stringify(content)}`);
-			else if (msg.origin?.type === "context") parts.push(`[Context]: ${content}`);
-			else parts.push(`[User]: ${content}`);
+			const label =
+				msg.origin?.type === "agent" ? "Agent message" : msg.origin?.type === "context" ? "Context" : "User";
+			parts.push(`[${label}]: ${quote(content)}`);
 		} else if (msg.role === "assistant") {
 			const toolCalls: string[] = [];
 
@@ -138,20 +140,20 @@ export function serializeConversation(messages: Message[]): string {
 					const argsStr = Object.entries(args)
 						.map(([k, v]) => `${k}=${JSON.stringify(v)}`)
 						.join(", ");
-					toolCalls.push(`${block.name}(${argsStr})`);
+					toolCalls.push(`${toolCallLabel(block)}(${argsStr})`);
 				}
 			}
 
 			if (msg.content.some((block) => block.type === "text")) {
-				parts.push(`[Assistant]: ${contentText(msg.content)}`);
+				parts.push(`[Assistant]: ${quote(contentText(msg.content))}`);
 			}
 			if (toolCalls.length > 0) {
-				parts.push(`[Assistant tool calls]: ${toolCalls.join("; ")}`);
+				parts.push(`[Assistant tool calls]: ${quote(toolCalls.join("; "))}`);
 			}
 		} else if (msg.role === "toolResult") {
 			const content = contentText(msg.content, "");
 			if (content) {
-				parts.push(`[Tool result]: ${truncateForSummary(content, TOOL_RESULT_MAX_CHARS)}`);
+				parts.push(`[Tool result]: ${quote(truncateForSummary(content, TOOL_RESULT_MAX_CHARS))}`);
 			}
 		}
 	}

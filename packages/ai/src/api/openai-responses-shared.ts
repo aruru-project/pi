@@ -224,6 +224,7 @@ function renderResponsesTranscript<TApi extends Api>(
 ) {
 	const normalizedContext = resolveTranscript(context, options?.supportsMidConvoSystemMessages);
 	const messages: ResponseInput = [];
+	const customCalls = new Set<string>();
 
 	const normalizeIdPart = (part: string): string => {
 		const sanitized = part.replace(/[^a-zA-Z0-9_-]/g, "_");
@@ -348,13 +349,16 @@ function renderResponsesTranscript<TApi extends Api>(
 				content.every((part) => part.type === "input_text")
 			) {
 				// Codex has a first-class mail item outside the public REST SDK's ResponseInputItem union.
-				const mail = {
+				const codexItems: (
+					| ResponseInputItem
+					| { type: "agent_message"; author: string; recipient: string; content: ResponseInputText[] }
+				)[] = messages;
+				codexItems.push({
 					type: "agent_message",
 					author: `/root/${sender.author}`,
 					recipient: `/root/${sender.recipient}`,
 					content,
-				};
-				messages.push(mail as unknown as ResponseInputItem);
+				});
 			} else {
 				messages.push({ role: "user", content });
 			}
@@ -396,7 +400,10 @@ function renderResponsesTranscript<TApi extends Api>(
 				} else if (block.type === "toolCall") {
 					const toolCall = block as ToolCall;
 					const [callId, itemIdRaw] = toolCall.id.split("|");
-					const customInputProperty = options?.grammarToolInputProperties?.get(toolCall.name);
+					// The clock namespace contains only functions. A grammar tool with the same
+					// bare name must not change the call or its paired result during replay.
+					const customInputProperty =
+						toolCall.namespace === "clock" ? undefined : options?.grammarToolInputProperties?.get(toolCall.name);
 					let itemId: string | undefined = itemIdRaw;
 
 					// For different-model messages, set id to undefined to avoid pairing validation.
@@ -425,6 +432,7 @@ function renderResponsesTranscript<TApi extends Api>(
 						...(isSameModel && toolCall.namespace !== undefined ? { namespace: toolCall.namespace } : {}),
 					};
 					if (customInputProperty !== undefined) {
+						customCalls.add(toolCall.id);
 						output.push({
 							type: "custom_tool_call",
 							...replayedCall,
@@ -454,7 +462,7 @@ function renderResponsesTranscript<TApi extends Api>(
 			const [callId] = msg.toolCallId.split("|");
 			const output = convertToolResultOutput(model, msg.content);
 
-			if (options?.grammarToolInputProperties?.has(msg.toolName)) {
+			if (customCalls.delete(msg.toolCallId)) {
 				messages.push({
 					type: "custom_tool_call_output",
 					call_id: callId,
