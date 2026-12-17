@@ -413,18 +413,18 @@ export class Agent {
 		await this.runPromptMessages(messages);
 	}
 
-	/** Continue from the current transcript. The last message must be a user or tool-result message. */
-	async continue(): Promise<void> {
+	/**
+	 * Continue the current transcript, or start from the next queued input. With `from: "queue"`
+	 * a tool result or user prompt left by an ended run is never itself a reason to make a request.
+	 * If the input was taken back, there is nothing to do.
+	 */
+	async continue(options?: { from: "queue" }): Promise<void> {
 		if (this.activeRun) {
 			throw new Error("Agent is already processing. Wait for completion before continuing.");
 		}
 
 		const lastMessage = this._state.messages[this._state.messages.length - 1];
-		if (!lastMessage || this._state.messages.every((message) => message.role === "system")) {
-			throw new Error("No messages to continue from");
-		}
-
-		if (lastMessage.role === "assistant") {
+		if (options?.from === "queue" || lastMessage?.role === "assistant") {
 			const queuedSteering = this.steeringQueue.drain();
 			if (queuedSteering.length > 0) {
 				await this.runPromptMessages(queuedSteering, { skipInitialSteeringPoll: true });
@@ -437,9 +437,13 @@ export class Agent {
 				return;
 			}
 
+			if (options?.from === "queue") return;
 			throw new Error("Cannot continue from message role: assistant");
 		}
 
+		if (!lastMessage || this._state.messages.every((message) => message.role === "system")) {
+			throw new Error("No messages to continue from");
+		}
 		await this.runContinuation();
 	}
 

@@ -54,7 +54,8 @@ export interface AssistantSessionOptions extends SessionServices {
 	selection(): { model: Model<Api> | undefined; thinkingLevel: ThinkingLevel };
 	opening(): Promise<{ text: string; changed: boolean }>;
 	refreshOpening(): void;
-	status(wokenBy: string): Promise<string>;
+	/** Optional source references stay in the private session so forgetting can also hide a copied status. */
+	status(wokenBy: string): Promise<string | { content: string; details: unknown }>;
 	sync(): Promise<void>;
 	forgotten(): Promise<{ revision: number; entryIds: string[] }>;
 	forgottenSince(since: number): Promise<string[]>;
@@ -281,10 +282,11 @@ export class AssistantSession {
 		await this.leadWithOpening();
 		const status = await this.options.status(wokenBy).catch(() => undefined);
 		if (status !== undefined) {
-			this.session.appendCustomMessageEntry(STATUS_NOTE_TYPE, status, false);
+			const { content, details } = typeof status === "string" ? { content: status, details: undefined } : status;
+			this.session.appendCustomMessageEntry(STATUS_NOTE_TYPE, content, false, details);
 			this.agent.state.messages = [
 				...this.agent.state.messages,
-				{ role: "custom", customType: STATUS_NOTE_TYPE, content: status, display: false, timestamp: Date.now() },
+				{ role: "custom", customType: STATUS_NOTE_TYPE, content, details, display: false, timestamp: Date.now() },
 			];
 		}
 		this.agent.state.model = model;

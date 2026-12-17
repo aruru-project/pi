@@ -147,7 +147,7 @@ beforeEach(async () => {
 		selection: () => ({ model, thinkingLevel: "high" }),
 		opening: async () => ({ text: "Resident", changed: false }),
 		refreshOpening() {},
-		status: async () => "Ready",
+		status: async () => ({ content: "Ready", details: { source: "work-reference" } }),
 		sync: async () => {},
 		forgotten: async () => ({ revision: 0, entryIds: hidden }),
 		forgottenSince: async () => [],
@@ -175,6 +175,19 @@ afterEach(async () => {
 	requests.length = replies.length = 0;
 	vi.restoreAllMocks();
 	vi.unstubAllGlobals();
+});
+
+it("saves the source of an opening status without giving its private reference to the model", async () => {
+	await session.prompt([user("Progress?")], "prompt");
+	expect(text(requests[0])).toContain("Ready");
+	expect(text(requests[0])).not.toContain("work-reference");
+	expect(history.getBranch()).toContainEqual(
+		expect.objectContaining({
+			customType: "assistant-status",
+			content: "Ready",
+			details: { source: "work-reference" },
+		}),
+	);
 });
 
 it("quitting during sleep saves unread mail but does not run a queued draft", async () => {
