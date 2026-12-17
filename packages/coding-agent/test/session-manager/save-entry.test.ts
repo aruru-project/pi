@@ -1,7 +1,23 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { type CustomEntry, SessionManager } from "../../src/core/session-manager.ts";
 
 describe("SessionManager.saveCustomEntry", () => {
+	it("recovers an accepted task before a session has any human input or model reply", () => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-receipt-"));
+		try {
+			const session = SessionManager.create(dir, dir);
+			const id = session.appendCustomEntry("receipt", { task: "review" }, { durable: true });
+			const reopened = SessionManager.open(session.getSessionFile()!, dir);
+			expect(reopened.getEntry(id)).toMatchObject({ data: { task: "review" } });
+			expect(reopened.buildSessionContext().messages).toEqual([]);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
 	it("saves custom entries and includes them in tree traversal", () => {
 		const session = SessionManager.inMemory();
 

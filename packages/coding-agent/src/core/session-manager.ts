@@ -129,6 +129,8 @@ export interface CustomEntry<T = unknown> extends SessionEntryBase {
 	type: "custom";
 	customType: string;
 	data?: T;
+	/** This fact must survive even if no user or assistant message follows. */
+	durable?: true;
 }
 
 /** Label entry for user-defined bookmarks/markers on entries. */
@@ -1186,14 +1188,16 @@ export class SessionManager {
 	}
 
 	/**
-	 * A new session file is created only once the session contains a user or assistant message.
+	 * A session starts on first conversation or an explicitly durable fact (e.g. a delivery receipt).
 	 * Setup entries alone (model, thinking level, system prompt) stay in memory so opening and
 	 * closing pi without chatting leaves no file behind. Starting at the user message (not the
 	 * first assistant reply) keeps the prompt on disk if the first turn never completes (#10000).
 	 */
-	private _hasConversation(): boolean {
+	private _needsFile(): boolean {
 		return this.fileEntries.some(
-			(e) => e.type === "message" && (e.message.role === "user" || e.message.role === "assistant"),
+			(e) =>
+				(e.type === "custom" && e.durable) ||
+				(e.type === "message" && (e.message.role === "user" || e.message.role === "assistant")),
 		);
 	}
 
@@ -1201,7 +1205,7 @@ export class SessionManager {
 		if (!this.persist || !this.sessionFile) return;
 
 		if (!this.flushed) {
-			if (!this._hasConversation()) return;
+			if (!this._needsFile()) return;
 			mkdirSync(dirname(this.sessionFile), { recursive: true });
 			const fd = openSync(this.sessionFile, "wx");
 			try {
@@ -1326,11 +1330,12 @@ export class SessionManager {
 	}
 
 	/** Append a custom entry (for extensions) as child of current leaf, then advance leaf. Returns entry id. */
-	appendCustomEntry(customType: string, data?: unknown): string {
+	appendCustomEntry(customType: string, data?: unknown, options?: { durable?: boolean }): string {
 		const entry: CustomEntry = {
 			type: "custom",
 			customType,
 			data,
+			...(options?.durable ? { durable: true } : {}),
 			id: generateId(this.byId),
 			parentId: this.leafId,
 			timestamp: new Date().toISOString(),
@@ -1753,9 +1758,8 @@ export class SessionManager {
 			this.sessionFile = newSessionFile;
 			this._buildIndex();
 
-			// Use the same rule as _persist(): write now if the branched path already
-			// has a conversation, otherwise let _persist() create the file later.
-			if (this._hasConversation()) {
+			// Use the same lazy file creation rule as _persist().
+			if (this._needsFile()) {
 				this._rewriteFile();
 				this.flushed = true;
 			} else {
