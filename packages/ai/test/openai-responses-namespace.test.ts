@@ -119,6 +119,34 @@ describe("OpenAI Responses terminal messages", () => {
 	});
 });
 
+describe("OpenAI Responses agent mail", () => {
+	it("delivers native mail on direct Codex and keeps attributed text for subscription sharing", () => {
+		const direct: Model<"openai-codex-responses"> = {
+			...model,
+			provider: "openai-codex",
+			api: "openai-codex-responses",
+			id: "gpt-6.3-astra",
+			baseUrl: "https://chatgpt.com/backend-api",
+		};
+		const text = "Report from reviewer: OK";
+		const context = normalizeContext({
+			messages: [
+				{ role: "user", origin: { type: "agent", author: "a", recipient: "b" }, content: text, timestamp: 1 },
+				{ role: "user", content: text, timestamp: 2 },
+			],
+		});
+		const content = [{ type: "input_text", text }];
+		expect(convertResponsesMessages(direct, context, new Set())).toEqual([
+			{ type: "agent_message", author: "/root/a", recipient: "/root/b", content },
+			{ role: "user", content },
+		]);
+		expect(convertResponsesMessages({ ...direct, provider: "openai-sub" }, context, new Set())).toEqual([
+			{ role: "user", content },
+			{ role: "user", content },
+		]);
+	});
+});
+
 describe("OpenAI Responses tool-call namespaces", () => {
 	it("round-trips a function namespace received only on output_item.done", async () => {
 		const output = createOutput();

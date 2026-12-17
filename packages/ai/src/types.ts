@@ -610,6 +610,9 @@ export interface SystemMessage {
 
 export interface UserMessage {
 	role: "user";
+	/** Input provenance at the model boundary. The portable user channel carries attributed
+	 * text; a provider with a dedicated agent input can use the original addresses instead. */
+	origin?: { type: "agent"; author?: string; recipient?: string } | { type: "context" };
 	content: string | (TextContent | ImageContent)[];
 	timestamp: number; // Unix timestamp in milliseconds
 }

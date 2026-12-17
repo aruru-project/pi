@@ -5,7 +5,6 @@ import type {
 	ResponseConfigurationUpdateItemParam,
 	ResponseCreateParamsStreaming,
 	ResponseInput,
-	ResponseInputContent,
 	ResponseInputImage,
 	ResponseInputItem,
 	ResponseInputText,
@@ -15,6 +14,7 @@ import type {
 	ResponseStreamEvent,
 	ResponseToolSearchOutputItemParam,
 } from "openai/resources/responses/responses.js";
+import { getCodexCapabilities } from "../codex-capabilities.ts";
 import { calculateCost } from "../models.ts";
 import type {
 	Api,
@@ -332,30 +332,31 @@ function renderResponsesTranscript<TApi extends Api>(
 				messages.push({ role: instructionRole, content: sanitizeSurrogates(text) });
 			}
 		} else if (msg.role === "user") {
-			if (typeof msg.content === "string") {
-				messages.push({
-					role: "user",
-					content: [{ type: "input_text", text: sanitizeSurrogates(msg.content) }],
-				});
-			} else {
-				const content: ResponseInputContent[] = msg.content.map((item): ResponseInputContent => {
-					if (item.type === "text") {
-						return {
-							type: "input_text",
-							text: sanitizeSurrogates(item.text),
-						} satisfies ResponseInputText;
-					}
-					return {
-						type: "input_image",
-						detail: "auto",
-						image_url: `data:${item.mimeType};base64,${item.data}`,
-					} satisfies ResponseInputImage;
-				});
-				if (content.length === 0) continue;
-				messages.push({
-					role: "user",
+			const parts = typeof msg.content === "string" ? [{ type: "text" as const, text: msg.content }] : msg.content;
+			const content = parts.map((item): ResponseInputText | ResponseInputImage =>
+				item.type === "text"
+					? { type: "input_text", text: sanitizeSurrogates(item.text) }
+					: { type: "input_image", detail: "auto", image_url: `data:${item.mimeType};base64,${item.data}` },
+			);
+			if (content.length === 0) continue;
+			const sender = msg.origin;
+			if (
+				sender?.type === "agent" &&
+				sender.author &&
+				sender.recipient &&
+				getCodexCapabilities(model)?.agentMessage &&
+				content.every((part) => part.type === "input_text")
+			) {
+				// Codex has a first-class mail item outside the public REST SDK's ResponseInputItem union.
+				const mail = {
+					type: "agent_message",
+					author: `/root/${sender.author}`,
+					recipient: `/root/${sender.recipient}`,
 					content,
-				});
+				};
+				messages.push(mail as unknown as ResponseInputItem);
+			} else {
+				messages.push({ role: "user", content });
 			}
 		} else if (msg.role === "assistant") {
 			const output: ResponseInput = [];
