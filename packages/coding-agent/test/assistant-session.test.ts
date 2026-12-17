@@ -103,6 +103,12 @@ let session: AssistantSession;
 let history: SessionManager;
 let retrying: PromiseWithResolvers<void>;
 let hidden: string[];
+let readingSettings: Promise<void> | undefined;
+let probing: Promise<void> | undefined;
+let opening: Promise<void> | undefined;
+
+// Session settlement and the offline peer both run on the microtask queue.
+const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
 
 beforeEach(async () => {
 	vi.stubGlobal("WebSocket", Socket);
@@ -128,6 +134,9 @@ beforeEach(async () => {
 	history = SessionManager.inMemory(tmpdir());
 	retrying = Promise.withResolvers();
 	hidden = [];
+	readingSettings = undefined;
+	probing = undefined;
+	opening = undefined;
 	session = new AssistantSession({
 		sessionManager: history,
 		settingsManager: SettingsManager.inMemory({ transport: "websocket" }),
@@ -140,23 +149,30 @@ beforeEach(async () => {
 				description: "Check work",
 				parameters: Type.Object({}),
 				async execute(id) {
+					if (probing) await probing;
 					return { content: [{ type: "text", text: `${id} ${"x".repeat(240)}` }], details: {} };
 				},
 			},
 		],
 		selection: () => ({ model, thinkingLevel: "high" }),
-		opening: async () => ({ text: "Resident", changed: false }),
+		opening: async () => {
+			if (opening) await opening;
+			return { text: "Resident", changed: false };
+		},
 		refreshOpening() {},
 		status: async () => ({ content: "Ready", details: { source: "work-reference" } }),
 		sync: async () => {},
 		forgotten: async () => ({ revision: 0, entryIds: hidden }),
 		forgottenSince: async () => [],
 		handoff: {
-			settings: async () => ({
-				startTokens: 4000,
-				keepRecentTokens: 50,
-				prompt: "Summarize pending tasks and permissions",
-			}),
+			settings: async () => {
+				if (readingSettings) await readingSettings;
+				return {
+					startTokens: 4000,
+					keepRecentTokens: 50,
+					prompt: "Summarize pending tasks and permissions",
+				};
+			},
 			status() {},
 			tell() {},
 			shortLocalTime: () => "",
@@ -190,6 +206,121 @@ it("saves the source of an opening status without giving its private reference t
 	);
 });
 
+it("stopping a wait that just crossed the handoff threshold defers the paid summary until new input", async () => {
+	await session.prompt([user("Earlier task")], "prompt");
+	replies.push({ ...sleep, tokens: 4200 });
+	const run = session.prompt([user("Watch the job")], "prompt");
+	await vi.waitFor(() => expect(session.persistent.status?.waitingUntil).toBeDefined());
+	expect(requests).toHaveLength(2);
+	await session.abort();
+	await run;
+	await flush();
+	expect(requests.slice(2).map(text)).toEqual([]);
+
+	await session.prompt([user("Resume")], "prompt");
+	await flush();
+	expect(requests.slice(2).map(text).join("\n")).toContain("Summarize pending tasks");
+});
+
+it("late settings cannot start a paid handoff after stopping a wait", async () => {
+	await session.prompt([user("Earlier task")], "prompt");
+	const settings = Promise.withResolvers<void>();
+	readingSettings = settings.promise;
+	replies.push(sleep);
+	const run = session.prompt([user("x".repeat(15_000))], "prompt");
+	await vi.waitFor(() => expect(session.persistent.status?.waitingUntil).toBeDefined());
+	await session.abort();
+	await run;
+	settings.resolve();
+	await flush();
+	expect(requests.slice(2).map(text)).toEqual([]);
+});
+
+it("a background summary leaves the wait alone and is still adopted when the user stops", async () => {
+	await session.prompt([user("Earlier task")], "prompt");
+	const settings = Promise.withResolvers<void>();
+	readingSettings = settings.promise;
+	replies.push(sleep, "Background summary");
+	const run = session.prompt([user("x".repeat(15_000))], "prompt");
+	await vi.waitFor(() => expect(session.persistent.status?.waitingUntil).toBeDefined());
+	settings.resolve();
+	await flush();
+	expect(text(requests[2])).toContain("Summarize pending tasks");
+	expect(session.persistent.status?.waitingUntil).toBeDefined();
+	await session.abort();
+	await run;
+	await flush();
+	expect(history.buildSessionContext().messages[0]).toMatchObject({
+		role: "compactionSummary",
+		summary: "Background summary",
+	});
+});
+
+it.each(["before", "during"])(
+	"a manual summary ready %s sleep carries the conversation past the wait",
+	async (when) => {
+		await session.prompt([user("Earlier task")], "prompt");
+		const probe = Promise.withResolvers<void>();
+		if (when === "before") probing = probe.promise;
+		replies.push({ calls: ["check", "wait"], tokens: 100 }, "Manual summary");
+		const run = session.prompt([user("Watch the job")], "prompt");
+		await flush();
+		const compact = session.handoff.compact("Keep the earlier task");
+		void compact.catch(() => {});
+		await flush();
+		probe.resolve();
+		await flush();
+		expect(text(requests[2])).toContain("Keep the earlier task");
+		expect(requests).toHaveLength(4);
+		expect(text(requests[3])).toContain("Manual summary");
+		expect(requests[3].input.some(({ output }) => output?.includes("interrupted"))).toBe(true);
+		expect((await compact).summary).toBe("Manual summary");
+		await run;
+	},
+);
+
+it("stopping returns while the queued question waits with a fresh signal and deadline", async () => {
+	const clock = vi.spyOn(Date, "now").mockReturnValue(Date.parse("2026-10-01T08:00:00Z"));
+	replies.push(sleep, sleep);
+	const run = session.prompt([user("Watch the job")], "prompt");
+	await vi.waitFor(() => expect(session.persistent.status?.waitingUntil).toBeDefined());
+	const signal = session.signal;
+	session.enqueue(user("Watch a different job"), "followUp");
+	clock.mockReturnValue(Date.parse("2026-10-01T09:00:00Z"));
+	let stopped = false;
+	const stop = session.abort().then(() => {
+		stopped = true;
+	});
+	await vi.waitFor(() => expect(session.persistent.status?.waitingUntil).toBe("2026-10-01T21:00:00.000Z"));
+	expect(stopped).toBe(true);
+	expect(signal?.aborted).toBe(true);
+	expect(session.signal).not.toBe(signal);
+	expect(session.persistent.status?.deadline).toBe("2026-10-02T09:00:00.000Z");
+	expect(text(requests[1])).toContain("Watch a different job");
+	await session.abort();
+	await stop;
+	await run;
+});
+
+it("taking back a draft while the new turn is opening leaves the mail in history", async () => {
+	replies.push(sleep);
+	const run = session.prompt([user("Watch the job")], "prompt");
+	await vi.waitFor(() => expect(session.persistent.status?.waitingUntil).toBeDefined());
+	session.enqueue(user("Queued question"), "followUp");
+	const gate = Promise.withResolvers<void>();
+	opening = gate.promise;
+	const stop = session.abort();
+	await flush();
+	session.arrive(mail, "work");
+	session.clearQueue();
+	gate.resolve();
+	await stop;
+	await run;
+	await session.waitForIdle();
+	expect(history.buildSessionContext().messages.at(-1)).toMatchObject({ content: "Peer report" });
+	expect(requests).toHaveLength(1);
+});
+
 it("quitting during sleep saves unread mail but does not run a queued draft", async () => {
 	replies.push(sleep);
 	const run = session.prompt([user("Watch the job")], "prompt");
@@ -211,6 +342,7 @@ it("cancelling a retry starts with the queued follow-up instead of repeating the
 	session.enqueue(user("Change direction"), "followUp");
 	await session.abort();
 	await run;
+	await session.waitForIdle();
 	expect(text(requests[2])).toContain("Change direction");
 	expect(text(requests[2])).toContain("Peer report");
 	expect(requests).toHaveLength(3);
@@ -221,6 +353,7 @@ it("stopping while the opening loads leaves the queued draft a turn of its own",
 	session.enqueue(user("Next task"), "followUp");
 	await session.abort();
 	await run;
+	await session.waitForIdle();
 	expect(requests).toHaveLength(1);
 	expect(text(requests[0])).toContain("Next task");
 });

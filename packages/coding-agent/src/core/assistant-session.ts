@@ -63,6 +63,8 @@ export interface AssistantSessionOptions extends SessionServices {
 	onEvent(event: AssistantSessionEvent): void;
 }
 
+type ReplyInput = { messages: AgentMessage[]; wokenBy: string } | "queue";
+
 export class AssistantSession {
 	private readonly options: AssistantSessionOptions;
 	private readonly agent: Agent;
@@ -91,7 +93,8 @@ export class AssistantSession {
 			complete: (system, prompt, signal) => this.complete(system, prompt, signal),
 			forgotten: () => this.forgottenEntries(),
 			ready: () => {
-				if (!this.running) this.settleSoon();
+				if (!this.running) this.settleSoon("handoff");
+				else if (this.handoff.manualReady) this.persistent.wake();
 			},
 		});
 		this.agent = createSessionAgent({
@@ -103,13 +106,13 @@ export class AssistantSession {
 			initialState: { tools: this.builtinTools },
 			identity: options.identity,
 			wrapPayload: options.wrapPayload,
-			// Before every request: a conversation grown long gets its hand-over record started. The record
-			// takes its place between replies; only past the point where she cannot go on without one does
-			// she wait for it here and go on from it inside the reply.
+			// Only a high-water request waits for writing. A ready manual record can
+			// also take its place here, after all the preceding tool results arrived.
 			prepareRequest: async ({ context }, signal) => {
 				const tokens = estimateContextTokens(convertToLlm(context.messages)).tokens;
 				this.handoff.consider(tokens);
-				if (this.handoff.mustWait(tokens)) {
+				const required = this.handoff.mustWait(tokens);
+				if (required) {
 					// Stop does not wait for the record: the request that follows ends at once.
 					if (signal?.aborted) return undefined;
 					const stopped = Promise.withResolvers<void>();
@@ -121,8 +124,12 @@ export class AssistantSession {
 						signal?.removeEventListener("abort", release);
 					}
 					if (signal?.aborted) return undefined;
-					if (await this.handoff.adopt((record) => this.takeOver(record, true)))
-						context = { ...context, messages: [...this.agent.state.messages] };
+				}
+				if (
+					(required || this.handoff.manualReady) &&
+					(await this.handoff.adopt((record) => this.takeOver(record, true)))
+				) {
+					context = { ...context, messages: [...this.agent.state.messages] };
 				}
 				// Each request (including retries) takes the latest choice; one already in flight is left alone.
 				return { ...this.options.selection(), context };
@@ -137,6 +144,8 @@ export class AssistantSession {
 			() => this.model,
 		);
 		this.persistent = new PersistentSession(this.agent, this.session, () => this.model);
+		// The record may be ready before the model's sleep call reaches execution.
+		this.persistent.hasPendingInput = () => this.handoff.manualReady;
 		this.agent.subscribe((event) => this.observe(event));
 	}
 
@@ -231,7 +240,7 @@ export class AssistantSession {
 	}
 
 	async abort(): Promise<void> {
-		this.handoff.abortManual();
+		this.handoff.abortPending();
 		if (!this.running) return;
 		this.stopRequested = true;
 		this.retry.abort();
@@ -251,10 +260,14 @@ export class AssistantSession {
 	}
 
 	prompt(messages: AgentMessage[], wokenBy: string): Promise<void> {
+		return this.start({ messages, wokenBy });
+	}
+
+	private start(input: ReplyInput): Promise<void> {
 		if (this.disposed) throw new Error("The assistant is shutting down");
 		if (this.running) throw new Error("The assistant is already replying");
 		this.stopRequested = false;
-		const run = this.respond(messages, wokenBy).then(
+		const run = this.respond(input).then(
 			() => this.settled(),
 			(err: unknown) => this.settled(err instanceof Error ? err.message : String(err)),
 		);
@@ -268,19 +281,25 @@ export class AssistantSession {
 		this.running = undefined;
 		this.persistent.settled();
 		this.stopRequested = false;
-		this.retry.end(false, error);
+		if (aborted) this.retry.cancelled();
+		else this.retry.end(false, error);
 		this.options.onEvent({ type: "agent_settled", aborted, ...(error === undefined ? {} : { error }) });
-		this.settleSoon();
+		this.settleSoon(aborted ? "abort" : "reply");
+		// Only unretracted drafts can start again. The cancelled reply (including
+		// its clock and abort promise) must not extend into that separate run.
+		if (aborted && !this.disposed && !this.running && this.agent.hasQueuedMessages(isDraft)) {
+			void this.start("queue");
+		}
 	}
 
-	private async respond(messages: AgentMessage[], wokenBy: string): Promise<void> {
+	private async respond(input: ReplyInput): Promise<void> {
 		const { model, thinkingLevel } = this.options.selection();
 		if (!model) return;
 		await this.settling;
 		void this.options.sync();
 		await this.dropForgotten().catch(() => {});
 		await this.leadWithOpening();
-		const status = await this.options.status(wokenBy).catch(() => undefined);
+		const status = input === "queue" ? undefined : await this.options.status(input.wokenBy).catch(() => undefined);
 		if (status !== undefined) {
 			const { content, details } = typeof status === "string" ? { content: status, details: undefined } : status;
 			this.session.appendCustomMessageEntry(STATUS_NOTE_TYPE, content, false, details);
@@ -291,16 +310,21 @@ export class AssistantSession {
 		}
 		this.agent.state.model = model;
 		this.agent.state.thinkingLevel = clampThinkingLevel(model, thinkingLevel);
-		if (this.stopRequested) {
+		if (input === "queue") {
+			// Keep drafts retractable through opening preparation. Never resume a
+			// cancelled retry from the user message or tool result at the tail.
+			this.stopRequested ||= !this.agent.hasQueuedMessages(isDraft);
+			if (this.stopRequested) return;
+			await this.agent.continue({ from: "queue" });
+		} else if (this.stopRequested) {
 			this.options.onEvent({ type: "agent_start" });
-			for (const message of messages) this.recordUnanswered(message);
-		} else await this.agent.prompt(messages);
-		for (;;) {
+			for (const message of input.messages) this.recordUnanswered(message);
+		} else await this.agent.prompt(input.messages);
+		while (!this.stopRequested) {
 			const last = this.agent.state.messages.at(-1);
 			const delay = RETRY_DELAYS_MS[this.retry.attempt];
 			if (
 				last?.role === "assistant" &&
-				!this.stopRequested &&
 				delay !== undefined &&
 				canRetryReply(last, (this.options.modelRuntime.getModel(last.provider, last.model) ?? model).contextWindow)
 			) {
@@ -313,16 +337,7 @@ export class AssistantSession {
 				}
 			} else if (last?.role === "assistant" && last.stopReason === "error") this.retry.end(false, last.errorMessage);
 			else this.retry.end(true);
-			if (this.stopRequested) {
-				this.retry.cancelled();
-				// File unread mail before the next draft. It must not open a turn of
-				// its own, even if it was ahead of a follow-up in the queue.
-				this.saveQueuedMail();
-			}
-			if (this.disposed || !this.agent.hasQueuedMessages(this.stopRequested ? isDraft : undefined)) break;
-			this.stopRequested = false;
-			// A cancelled retry left a user message or tool result at the tail. Only a
-			// retry may resume from it. A queued turn must start with its own input.
+			if (this.stopRequested || !this.agent.hasQueuedMessages()) break;
 			await this.agent.continue({ from: "queue" });
 		}
 	}
@@ -349,15 +364,15 @@ export class AssistantSession {
 		this.contextReady = false;
 	}
 
-	private settleSoon(): void {
-		this.settling = this.settling.then(() => this.settleContext()).catch(() => {});
+	private settleSoon(reason: "reply" | "abort" | "handoff"): void {
+		this.settling = this.settling.then(() => this.settleContext(reason === "reply")).catch(() => {});
 	}
 
 	/**
 	 * Between replies: her words reach Main, what she just forgot leaves what the model is given, and
 	 * a hand-over record that is ready takes its place, or one is started when the conversation is long.
 	 */
-	private async settleContext(): Promise<void> {
+	private async settleContext(considerHandoff: boolean): Promise<void> {
 		if (this.disposed) return;
 		if (this.forgetting) {
 			this.forgetting = false;
@@ -370,7 +385,7 @@ export class AssistantSession {
 		if (this.running !== undefined) return;
 		const adoption = this.handoff.adopt((record) => this.takeOver(record));
 		if (adoption !== undefined) await adoption;
-		else if (this.contextReady)
+		else if (considerHandoff && this.contextReady)
 			this.handoff.consider(estimateContextTokens(convertToLlm(this.agent.state.messages)).tokens);
 	}
 

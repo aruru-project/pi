@@ -225,6 +225,11 @@ export class Handoff {
 		await this.writing?.promise;
 	}
 
+	/** A manual caller is waiting for this record to be adopted at the next safe boundary. */
+	get manualReady(): boolean {
+		return this.manual !== undefined && this.record !== undefined;
+	}
+
 	/** Adopt the ready record once. Only report a manual compact after adoption actually completes. */
 	adopt(use: (record: HandoffRecord) => Promise<boolean>): Promise<boolean> | undefined {
 		const record = this.record;
@@ -260,8 +265,13 @@ export class Handoff {
 		return true;
 	}
 
-	abortManual(): void {
-		if (!this.manual || this.adopting?.committed) return;
+	/** Cancel a manual compact and pending threshold checks, not a background write already in flight. */
+	abortPending(): void {
+		if (!this.manual || this.adopting?.committed) {
+			// Settings may arrive after the user stopped the reply that requested them.
+			this.epoch += 1;
+			return;
+		}
 		this.adopting = undefined;
 		this.discard();
 	}
