@@ -227,7 +227,8 @@ export class AssistantSession {
 		this.agent.takeQueuedMessages(isDraft);
 	}
 
-	private recordUnanswered(message: AgentMessage): void {
+	/** Save an incoming message without starting a reply, e.g. while reloading the resident's tools. */
+	recordUnanswered(message: AgentMessage): void {
 		this.observe({ type: "message_start", message });
 		this.observe({ type: "message_end", message });
 		// The agent did not run. Keep its cached context in step with the session file.
