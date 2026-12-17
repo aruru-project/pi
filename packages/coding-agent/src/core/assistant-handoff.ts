@@ -149,7 +149,7 @@ export class Handoff {
 			)
 				return;
 			if (Date.now() < this.retryAt) return;
-			this.start(true);
+			this.start("background");
 		});
 	}
 
@@ -166,7 +166,7 @@ export class Handoff {
 		if (this.failures === 0 && tokens < startTokens)
 			return `对话约 ${tokens} token，还没到开始整理的 ${startTokens} token，现在不用整理。`;
 		this.retryAt = 0;
-		this.start(true);
+		this.start("background");
 		return this.writing === undefined
 			? "现在没有可以整理的较早对话。"
 			: "已开始重新整理，聊天照常。完成或失败都会显示在状态栏。";
@@ -187,7 +187,7 @@ export class Handoff {
 			throw new HandoffError("cancelled", "Compaction cancelled");
 		if (!this.writing && !this.record && !this.adopting) {
 			if (!this.settings) throw new HandoffError("failed", this.settingsError ?? "Main 尚未提供滚动整理设置");
-			this.start(true, instructions);
+			this.start("background", instructions);
 			if (!this.writing) {
 				const message = "现在没有可以整理的较早对话。";
 				this.deps.tell(message);
@@ -221,7 +221,7 @@ export class Handoff {
 		await this.refresh();
 		if (epoch !== this.epoch || !this.mustWait(tokens) || this.record !== undefined || this.adopting !== undefined)
 			return;
-		if (this.writing === undefined) this.start(false);
+		if (this.writing === undefined) this.start("required");
 		await this.writing?.promise;
 	}
 
@@ -301,11 +301,11 @@ export class Handoff {
 		);
 	}
 
-	private start(background: boolean, instructions?: string): void {
+	private start(mode: "background" | "required", instructions?: string): void {
 		// Capture one complete configuration. Reading newer settings never changes a write in flight.
 		const settings = this.settings!;
 		const limits = this.limits();
-		const prepared = prepareHandoff(this.deps.branch(), limits.keepRecentTokens);
+		const prepared = prepareHandoff(this.deps.branch(), limits.keepRecentTokens, mode);
 		if (prepared === undefined) return;
 		const startedAt = new Date(Date.now());
 		const cancel = new AbortController();
@@ -321,7 +321,7 @@ export class Handoff {
 					this.toldFailure = false;
 					this.record = record;
 					this.failureReason = undefined;
-					if (background || this.manual) this.deps.ready();
+					if (mode === "background" || this.manual) this.deps.ready();
 				},
 				(error: unknown) => {
 					if (cancel.signal.aborted) return;
@@ -388,9 +388,13 @@ export interface PreparedHandoff {
 /**
  * Where the conversation is cut for a hand-over record: at the start of a turn (her owner's
  * message, a Work's message or the status note before them), so that about `keepRecentTokens` of
- * the latest conversation stay whole. Undefined when nothing lies before such a point.
+ * the latest conversation stay whole. Only a required handoff can split one long turn.
  */
-export function prepareHandoff(branch: SessionEntry[], keepRecentTokens: number): PreparedHandoff | undefined {
+export function prepareHandoff(
+	branch: SessionEntry[],
+	keepRecentTokens: number,
+	mode: "background" | "required" = "background",
+): PreparedHandoff | undefined {
 	if (branch.at(-1)?.type === "compaction") return undefined;
 	// What the model is given now: the latest record first, then what it kept and what was said since.
 	const entries = buildSessionProjection(branch).entries.filter((entry) => entry.messages.length > 0);
@@ -403,15 +407,29 @@ export function prepareHandoff(branch: SessionEntry[], keepRecentTokens: number)
 		return before !== "user" && before !== "custom";
 	};
 	const tokens = entries.map((entry) => entry.messages.reduce((sum, message) => sum + estimateTokens(message), 0));
-	let cut = -1;
-	let kept = 0;
-	for (let index = entries.length - 1; index > start; index -= 1) {
-		kept += tokens[index]!;
-		if (!opensTurn(index)) continue;
-		cut = index;
-		if (kept >= keepRecentTokens) break;
+	const findCut = (eligible: (index: number) => boolean): number => {
+		let cut = -1;
+		let kept = 0;
+		for (let index = entries.length - 1; index > start; index -= 1) {
+			kept += tokens[index]!;
+			if (!eligible(index)) continue;
+			cut = index;
+			if (kept >= keepRecentTokens) break;
+		}
+		return cut;
+	};
+	let cut = findCut(opensTurn);
+	if (cut < 0 && mode === "required") {
+		// A single task can run for many tool batches without another user message.
+		// Hand over at least one finished batch and keep the latest call with all its results.
+		cut = findCut(
+			(index) =>
+				entries[index - 1]!.messages[0]!.role === "toolResult" &&
+				entries[index]!.messages[0]!.role === "assistant" &&
+				entries[index + 1]?.messages[0]?.role === "toolResult",
+		);
 	}
-	if (cut <= start) return undefined;
+	if (cut < 0) return undefined;
 	return {
 		handedOver: entries.slice(start, cut).flatMap((entry) => entry.messages),
 		firstKeptEntryId: entries[cut]!.sourceEntry.id,

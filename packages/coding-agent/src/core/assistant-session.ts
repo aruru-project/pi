@@ -37,6 +37,11 @@ const RETRY_DELAYS_MS = [2_000, 6_000, 15_000];
 /** What an entry her owner had her forget says in her conversation from then on. */
 const FORGOTTEN_NOTE = "（这一条里的事主人让我忘掉了。）";
 
+// Mail may occupy a user slot in the transcript, but it is not a queued draft.
+function isDraft(message: AgentMessage): boolean {
+	return message.role === "user" && message.origin === undefined;
+}
+
 export type AssistantSessionEvent =
 	| AgentEvent
 	| SessionRetryEvent
@@ -70,6 +75,7 @@ export class AssistantSession {
 	private settling: Promise<void> = Promise.resolve();
 	private running?: Promise<void>;
 	private stopRequested = false;
+	private disposed = false;
 	private readonly builtinTools: AgentTool[];
 	readonly extensions = new AssistantTools();
 
@@ -152,6 +158,13 @@ export class AssistantSession {
 		return this.builtinTools;
 	}
 
+	/** The owner has applied the initial selection or changed it for subsequent requests. */
+	async modelSelected(previousModel?: Model<Api>): Promise<void> {
+		this.persistent.modelChanged();
+		const model = this.model;
+		if (model) await this.extensions.modelSelected(model, previousModel);
+	}
+
 	async setExtensionTools(
 		tools: AgentTool[],
 		modules: AssistantToolModules,
@@ -192,7 +205,7 @@ export class AssistantSession {
 			this.enqueue(message, delivery);
 			return;
 		}
-		if (this.model) {
+		if (!this.disposed && this.model) {
 			void this.prompt([message], wokenBy);
 			return;
 		}
@@ -201,12 +214,19 @@ export class AssistantSession {
 
 	clearQueue(): void {
 		// Leave accepted mail in the loop, not between a tool call and its result.
-		this.agent.takeQueuedMessages((message) => message.role === "user");
+		this.agent.takeQueuedMessages(isDraft);
 	}
 
 	private recordUnanswered(message: AgentMessage): void {
 		this.observe({ type: "message_start", message });
 		this.observe({ type: "message_end", message });
+		// The agent did not run. Keep its cached context in step with the session file.
+		this.agent.state.messages.push(message);
+	}
+
+	private saveQueuedMail(): void {
+		const mail = this.agent.takeQueuedMessages((message) => !isDraft(message));
+		for (const message of mail) this.recordUnanswered(message);
 	}
 
 	async abort(): Promise<void> {
@@ -219,6 +239,7 @@ export class AssistantSession {
 	}
 
 	async dispose(): Promise<void> {
+		this.disposed = true;
 		this.handoff.stop();
 		try {
 			await this.abort();
@@ -229,6 +250,7 @@ export class AssistantSession {
 	}
 
 	prompt(messages: AgentMessage[], wokenBy: string): Promise<void> {
+		if (this.disposed) throw new Error("The assistant is shutting down");
 		if (this.running) throw new Error("The assistant is already replying");
 		this.stopRequested = false;
 		const run = this.respond(messages, wokenBy).then(
@@ -241,14 +263,7 @@ export class AssistantSession {
 
 	private settled(error?: string): void {
 		const aborted = this.stopRequested;
-		if (aborted || error !== undefined) {
-			// The last tool has settled. Save unread mail without starting another request.
-			const mail = this.agent.takeQueuedMessages((message) => message.role !== "user");
-			if (mail.length > 0) {
-				this.invalidateContext();
-				for (const message of mail) this.recordUnanswered(message);
-			}
-		}
+		if (aborted || error !== undefined) this.saveQueuedMail();
 		this.running = undefined;
 		this.persistent.settled();
 		this.stopRequested = false;
@@ -272,15 +287,12 @@ export class AssistantSession {
 				{ role: "custom", customType: STATUS_NOTE_TYPE, content: status, display: false, timestamp: Date.now() },
 			];
 		}
+		this.agent.state.model = model;
+		this.agent.state.thinkingLevel = clampThinkingLevel(model, thinkingLevel);
 		if (this.stopRequested) {
 			this.options.onEvent({ type: "agent_start" });
 			for (const message of messages) this.recordUnanswered(message);
-			this.agent.state.messages = [...this.agent.state.messages, ...messages];
-			return;
-		}
-		this.agent.state.model = model;
-		this.agent.state.thinkingLevel = clampThinkingLevel(model, thinkingLevel);
-		await this.agent.prompt(messages);
+		} else await this.agent.prompt(messages);
 		for (;;) {
 			const last = this.agent.state.messages.at(-1);
 			const delay = RETRY_DELAYS_MS[this.retry.attempt];
@@ -290,20 +302,26 @@ export class AssistantSession {
 				delay !== undefined &&
 				canRetryReply(last, (this.options.modelRuntime.getModel(last.provider, last.model) ?? model).contextWindow)
 			) {
-				if (
-					await this.retry.prepare(last, RETRY_DELAYS_MS.length, delay, (failed) => this.leaveOutOfContext(failed))
-				) {
+				const retry = await this.retry.prepare(last, RETRY_DELAYS_MS.length, delay, (failed) =>
+					this.leaveOutOfContext(failed),
+				);
+				if (retry && !this.stopRequested) {
 					await this.agent.continue();
 					continue;
 				}
 			} else if (last?.role === "assistant" && last.stopReason === "error") this.retry.end(false, last.errorMessage);
 			else this.retry.end(true);
-			// An ordinary abort can leave draft input to run next. Mail alone must not
-			// undo the stop, including after the owner took all drafts back.
-			if (!this.agent.hasQueuedMessages(this.stopRequested ? (message) => message.role === "user" : undefined))
-				break;
+			if (this.stopRequested) {
+				this.retry.cancelled();
+				// File unread mail before the next draft. It must not open a turn of
+				// its own, even if it was ahead of a follow-up in the queue.
+				this.saveQueuedMail();
+			}
+			if (this.disposed || !this.agent.hasQueuedMessages(this.stopRequested ? isDraft : undefined)) break;
 			this.stopRequested = false;
-			await this.agent.continue();
+			// A cancelled retry left a user message or tool result at the tail. Only a
+			// retry may resume from it. A queued turn must start with its own input.
+			await this.agent.continue({ from: "queue" });
 		}
 	}
 
@@ -338,6 +356,7 @@ export class AssistantSession {
 	 * a hand-over record that is ready takes its place, or one is started when the conversation is long.
 	 */
 	private async settleContext(): Promise<void> {
+		if (this.disposed) return;
 		if (this.forgetting) {
 			this.forgetting = false;
 			// Main hides the exchange she was asked in once it has it; then what is hidden leaves her context.
