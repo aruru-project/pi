@@ -1,8 +1,8 @@
 // Use the real session, loop and Codex transport. Only the WebSocket peer is scripted.
-import { mkdtempSync, rmSync } from "node:fs";
+import { copyFileSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { Model } from "@earendil-works/pi-ai";
+import { getCodexCapabilities, type Model } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { AuthStorage } from "../src/core/auth-storage.ts";
@@ -10,6 +10,7 @@ import {
 	type AgentSession,
 	AssistantSession,
 	createAgentSession,
+	DefaultResourceLoader,
 	getPersistentCapability,
 	ModelRuntime,
 	SessionManager,
@@ -256,6 +257,12 @@ it("restores the switch before any prompt, not in a copied conversation or after
 	sessions.push(restored);
 	expect(restored.thinkingLevel).toBe("low");
 	expect(restored.persistent.status?.enabled).toBe(true);
+	// Pi import preserves the header ID: a second file is still a separate Work.
+	const copy = join(dir, "copy.jsonl");
+	copyFileSync(file, copy);
+	const imported = await coding(SessionManager.open(copy, dir));
+	expect(imported.sessionId).toBe(session.sessionId);
+	expect(imported.persistent.status?.enabled).toBe(false);
 	const fork = await coding(SessionManager.forkFrom(file, dir, dir));
 	expect(fork.persistent.status?.enabled).toBe(false);
 	await restored.reload();
@@ -267,6 +274,91 @@ it("restores the switch before any prompt, not in a copied conversation or after
 	expect(restored.persistent.status?.enabled).toBe(false);
 	expect((await coding(SessionManager.open(file, dir))).persistent.status?.enabled).toBe(false);
 	expect(getPersistentCapability({ ...model, provider: "another" })).toBeUndefined();
+});
+
+it("a custom stream taking over the Codex API keeps ordinary replies but loses private Codex inputs", async () => {
+	// This takeover keeps the direct endpoint and catalog and ignores onPayload. Previously
+	// the Work showed Persistent as on while the relay actually sent ordinary requests.
+	runtime.registerProvider(model.provider, { models: [model] });
+	const direct = runtime.getProvider(model.provider)!;
+	const session = await coding();
+	session.persistent.set(true);
+	// Context hooks run between model selection and dispatch, so even a prepared
+	// request can land on a new transport.
+	const transform = session.agent.transformContext;
+	session.agent.transformContext = async (messages, signal) => {
+		runtime.registerProvider(model.provider, {
+			api: model.api,
+			streamSimple: (selected, context, options) =>
+				direct.streamSimple(selected, context, { ...options, onPayload: undefined }),
+		});
+		return transform?.(messages, signal) ?? messages;
+	};
+	await session.prompt("A selection made before the takeover");
+	expect(session.messages.at(-1)).toMatchObject({ stopReason: "error" });
+	await runtime.refresh({ allowNetwork: false });
+	expect(getCodexCapabilities(runtime.getModel(model.provider, model.id))).toBeUndefined();
+	expect(getPersistentCapability(session.model)).toBeUndefined();
+	expect(session.persistent.status).toBeUndefined();
+	expect(() => session.persistent.set(true)).toThrow();
+	const ordinary = await coding();
+	await ordinary.sendCustomMessage(
+		{
+			customType: "dock-work-message",
+			display: true,
+			content: "Relay mail",
+			details: { from: { id: "peer", relation: "peer" }, recipient: "owner" },
+		},
+		{ triggerTurn: true },
+	);
+	expect(ordinary.getLastAssistantText()).toBe("Finished");
+	expect(text(requests[0])).toContain("Relay mail");
+	expect(requests[0].input.some((item) => item.type === "agent_message")).toBe(false);
+	runtime.unregisterProvider(model.provider);
+	runtime.registerProvider(model.provider, { models: [model], headers: { "x-normal": "header" } });
+	expect(getPersistentCapability(runtime.getModel(model.provider, model.id))).toEqual({ overridesThinking: true });
+	expect(session.persistent.status?.enabled).toBe(false);
+	runtime.registerNativeProvider({
+		...direct,
+		streamSimple: (selected, context, options) => direct.streamSimple(selected, context, options),
+	});
+	expect(getCodexCapabilities(runtime.getModel(model.provider, model.id))).toBeUndefined();
+});
+
+it("a speed hook preserves Persistent, but a request reroute closes the switch and reports the failure", async () => {
+	let reroute = false;
+	const loader = new DefaultResourceLoader({
+		cwd: dir,
+		agentDir: dir,
+		settingsManager: settings,
+		extensionFactories: [
+			(pi) => {
+				pi.on("before_provider_request", ({ payload }) => ({
+					...(payload as object),
+					service_tier: "priority",
+					...(reroute ? { model: "other" } : {}),
+				}));
+			},
+		],
+	});
+	await loader.reload();
+	const { session } = await createAgentSession({
+		cwd: dir,
+		agentDir: dir,
+		modelRuntime: runtime,
+		model,
+		settingsManager: settings,
+		sessionManager: SessionManager.inMemory(dir),
+		resourceLoader: loader,
+	});
+	sessions.push(session);
+	session.persistent.set(true);
+	await session.prompt("Original route");
+	expect(requests[0]).toMatchObject({ service_tier: "priority", reasoning: { effort: "disabled" } });
+	reroute = true;
+	await session.prompt("Changed route");
+	expect(session.messages.at(-1)).toMatchObject({ stopReason: "error" });
+	expect(session.persistent.status?.enabled).toBe(false);
 });
 
 it("does not reuse a relay's connection or private Codex inputs after changing routes", async () => {

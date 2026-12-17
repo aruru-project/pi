@@ -3,7 +3,7 @@ import { type AgentMessage, setDefaultStreamFn, type ThinkingLevel } from "@eare
 import { clampThinkingLevel, type Message, type Model, streamSimple } from "@earendil-works/pi-ai/compat";
 import { getAgentDir } from "../config.ts";
 import { resolvePath } from "../utils/paths.ts";
-import { AgentSession, type AgentSessionConfig, markRuntimeStreamFunction } from "./agent-session.ts";
+import { AgentSession, type AgentSessionConfig } from "./agent-session.ts";
 import { formatNoModelsAvailableMessage } from "./auth-guidance.ts";
 import { CacheWarmer } from "./cache-warmer.ts";
 import { DEFAULT_THINKING_LEVEL } from "./defaults.ts";
@@ -352,8 +352,6 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		initialState: { systemPrompt: "", model, thinkingLevel, tools: [], messages: existingSession.messages },
 		convertToLlm: convertToLlmWithBlockImages,
 	});
-	// This stream resolves auth through modelRuntime, so summaries must not pre-resolve it (#11520).
-	markRuntimeStreamFunction(agent.streamFunction, modelRuntime);
 
 	// Restore missing settings metadata for older sessions.
 	if (hasExistingSession) {

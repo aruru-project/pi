@@ -2,7 +2,13 @@
  * The two Dock modes run the same agent loop against one session, credential
  * owner and transport. Project discovery and warming belong only to coding.
  */
-import { Agent, type AgentInitialState, type AgentMessage, type AgentOptions } from "@earendil-works/pi-agent-core";
+import {
+	Agent,
+	type AgentInitialState,
+	type AgentMessage,
+	type AgentOptions,
+	type StreamFn,
+} from "@earendil-works/pi-agent-core";
 import type { Api, ClientIdentity, Model, ModelsSimpleStreamOptions } from "@earendil-works/pi-ai";
 import type { CacheWarmer } from "./cache-warmer.ts";
 import { getClientIdentity } from "./client-identity.ts";
@@ -11,6 +17,15 @@ import { convertToLlm } from "./messages.ts";
 import type { ModelRuntime } from "./model-runtime.ts";
 import type { SessionManager } from "./session-manager.ts";
 import type { SettingsManager } from "./settings-manager.ts";
+
+/**
+ * The runtime that owns a stream decides its transport and resolves auth itself.
+ * Passing pre-resolved credentials would replace the stored OAuth login (#11520).
+ */
+export const runtimeStreamFunctions = new WeakMap<StreamFn, ModelRuntime>();
+
+/** Scoped to the exact request prepared for one inference, never a summary or a later selection. */
+export const requestRouteChecks = new WeakMap<Model<Api>, (model: Model<Api>) => void>();
 
 export interface SessionServices {
 	sessionManager: SessionManager;
@@ -122,6 +137,9 @@ export function createSessionAgent(options: SessionAgentOptions): Agent {
 				if (options.onPayload !== agent.onPayload) coding.cacheWarmer.cancel();
 				else coding.cacheWarmer.start({ model, context, options: requestOptions }, cacheContextIsCurrent(model));
 			}
+			// A context hook can replace the provider after prepareRequest. A custom
+			// stream is not required to run onPayload, so check before handing it the request.
+			requestRouteChecks.get(model)?.(modelRuntime.streamModel(model));
 			return modelRuntime.streamSimple(model, context, requestOptions);
 		},
 		onPayload: transformProviderPayload,
@@ -144,6 +162,7 @@ export function createSessionAgent(options: SessionAgentOptions): Agent {
 		// A model switch may replace a tool while a reply is still in flight.
 		agent.prepareNextTurnWithContext = ({ context }) => ({ context: { ...context, tools: agent.state.tools } });
 	}
+	runtimeStreamFunctions.set(agent.streamFunction, modelRuntime);
 	return agent;
 }
 

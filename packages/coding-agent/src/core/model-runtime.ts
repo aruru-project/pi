@@ -30,6 +30,7 @@ import {
 	type ImageModel,
 	type ImagesContext,
 	type ImagesOptions,
+	isModelType,
 	type LoginOptions,
 	lazyStream,
 	type Message,
@@ -79,6 +80,7 @@ import {
 	type CompatibilityRequestConfig,
 	composeModelProvider,
 	configuredRequestAuthStatus,
+	extensionStreamFor,
 	type ProviderConfigInput,
 	resolveCompatibilityRequestConfig,
 	resolveConfiguredModelHeaders,
@@ -176,6 +178,16 @@ function mergeHeaders(
 		merged[name] = value;
 	}
 	return merged;
+}
+
+type StreamSelection = Pick<Model<Api>, "api" | "provider" | "extensionStream">;
+
+type ExtensionTransport = "replacement" | ProviderConfigInput | undefined;
+
+function withStreamSource<T extends StreamSelection>(model: T, transport: ExtensionTransport): T {
+	const custom = transport === "replacement" || !!extensionStreamFor(model.api, transport);
+	if (custom === !!model.extensionStream) return model;
+	return { ...model, extensionStream: custom ? true : undefined };
 }
 
 /** Configured pi-ai Models collection used by coding-agent and SDK consumers. */
@@ -336,9 +348,48 @@ export class ModelRuntime implements Models {
 		]);
 	}
 
+	/** Native replacements own every API; an overlay only intercepts its registered API. */
+	private extensionTransport(providerId: string): ExtensionTransport {
+		if (!this.defaultBuiltins.has(providerId)) return undefined;
+		if (
+			this.nativeExtensionProviders.has(providerId) ||
+			this.builtins.get(providerId) !== this.defaultBuiltins.get(providerId)
+		)
+			return "replacement";
+		if (this.compositionErrors.has(providerId)) return undefined;
+		const extension = this.extensionProviders.get(providerId);
+		return extension?.streamSimple ? extension : undefined;
+	}
+
+	/** Re-evaluate old selections after a provider registration, removal, or refresh. */
+	streamModel<T extends StreamSelection>(model: T): T {
+		return withStreamSource(model, this.extensionTransport(model.provider));
+	}
+
 	/** Returns the provider without virtual models, or undefined when only virtual models define it. */
 	private recomposeProvider(providerId: string): Provider | undefined {
-		const provider = this.composeProvider(providerId);
+		let provider = this.composeProvider(providerId);
+		const transport = this.extensionTransport(providerId);
+		if (provider && transport) {
+			const original = provider;
+			const project = <T extends StreamSelection>(model: T) => withStreamSource(model, transport);
+			const projectAny = (model: AnyModel) => (isModelType(model, "chat") ? project(model) : model);
+			// Keep the same provider, URL and API for ordinary requests. Record who will
+			// actually handle the call both in the catalog and on explicit SDK models.
+			provider = {
+				...original,
+				getModels: () => original.getModels().map(project),
+				getAllModels: () => (original.getAllModels?.() ?? original.getModels()).map(projectAny),
+				filterModels:
+					original.filterModels &&
+					((models, credential) => original.filterModels!(models, credential).map(project)),
+				filterAllModels:
+					original.filterAllModels &&
+					((models, credential) => original.filterAllModels!(models, credential).map(projectAny)),
+				stream: (model, context, options) => original.stream(project(model), context, options),
+				streamSimple: (model, context, options) => original.streamSimple(project(model), context, options),
+			};
+		}
 		const virtualModels = [...(this.virtualModels.get(providerId)?.values() ?? [])].map((entry) => entry.model);
 		if (virtualModels.length > 0) this.models.setProvider(withVirtualModels(providerId, provider, virtualModels));
 		else if (provider) this.models.setProvider(provider);

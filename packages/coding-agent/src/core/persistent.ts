@@ -1,4 +1,6 @@
 // A session preference, a rolling per-run budget and a request-local Codex tool namespace.
+import { createHash } from "node:crypto";
+import { resolve } from "node:path";
 import type {
 	Agent,
 	AgentContext,
@@ -8,6 +10,7 @@ import type {
 } from "@earendil-works/pi-agent-core";
 import { type Api, getCodexCapabilities, type Model, type SystemMessage } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
+import { requestRouteChecks, runtimeStreamFunctions } from "./session-agent.ts";
 import type { SessionManager } from "./session-manager.ts";
 
 export interface PersistentStatus {
@@ -18,7 +21,7 @@ export interface PersistentStatus {
 	waitingUntil?: string;
 }
 
-type Selection = Pick<Model<Api>, "provider" | "id" | "api" | "baseUrl">;
+type Selection = Pick<Model<Api>, "provider" | "id" | "api" | "baseUrl" | "extensionStream">;
 
 /** Only expose the mode for a verified model and transport, never by a model's display name. */
 export function getPersistentCapability(model: Selection | undefined): { overridesThinking: boolean } | undefined {
@@ -43,6 +46,13 @@ const budgetInstructions = `<developer_instructions>Use the available time to de
 
 function record(value: unknown): value is Record<string, unknown> {
 	return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+// Import can copy the whole log, including its header ID. Bind the switch to
+// the selected file too, without putting its absolute path in the record.
+function sessionFileKey(session: SessionManager): string | undefined {
+	const file = session.getSessionFile();
+	return file && createHash("sha256").update(resolve(file)).digest("hex");
 }
 
 function utc(time: number): string {
@@ -70,8 +80,11 @@ export class PersistentSession {
 	constructor(agent: Agent, session: SessionManager, model: () => Selection | undefined, cancelWarm?: () => void) {
 		this.agent = agent;
 		this.session = session;
-		this.model = model;
-		this.available = !!getPersistentCapability(model());
+		this.model = () => {
+			const selected = model();
+			return selected && this.streamModel(selected);
+		};
+		this.available = !!getPersistentCapability(this.model());
 		this.cancelWarm = cancelWarm;
 		// Like a session name, the preference belongs to this session, not the selected tree leaf.
 		const entries = session.getEntries();
@@ -81,6 +94,7 @@ export class PersistentSession {
 			saved?.type === "custom" &&
 			record(saved.data) &&
 			saved.data.sessionId === session.getSessionId() &&
+			saved.data.fileKey === sessionFileKey(session) &&
 			saved.data.enabled === true
 		) {
 			this.active = this.openWindow();
@@ -95,41 +109,55 @@ export class PersistentSession {
 		this.installRequests();
 	}
 
+	private streamModel<T extends Selection>(model: T): T {
+		const runtime = runtimeStreamFunctions.get(this.agent.streamFunction);
+		return runtime ? runtime.streamModel(model) : { ...model, extensionStream: true };
+	}
+
 	private installRequests(): void {
 		const { agent } = this;
 		const prepare = agent.prepareRequest;
 		agent.prepareRequest = async (request, signal) => {
 			const previous = await prepare?.(request, signal);
 			const context = previous?.context ?? request.context;
-			const selected = previous?.model ?? request.model;
+			const selected = this.streamModel(previous?.model ?? request.model);
 			const active = this.active;
 			// Keep the namespace reserved even after turning it off. A late clock.sleep
 			// must never run an unrelated extension called sleep.
 			const toolNamespaces = new Map(context.toolNamespaces).set("clock", active?.tools ?? []);
-			const update = { ...previous, context: { ...context, toolNamespaces } };
+			const update = { ...previous, model: selected, context: { ...context, toolNamespaces } };
 			if (!active) return update;
 			signal?.throwIfAborted();
-			if (!getPersistentCapability(selected)) {
-				throw new Error("本次请求的模型不支持持续模式，请关闭持续模式或切换模型。");
-			}
+			const assertRoute = (target: Selection) => {
+				if (getPersistentCapability(target)) return;
+				if (active === this.active) this.set(false);
+				throw new Error("实际使用的模型通道不支持持续模式，已关闭。请检查模型设置。");
+			};
+			assertRoute(selected);
+			// Don't replay historical configuration_update efforts or save the ordinary
+			// preference as the provider effort actually used for this response.
+			const requestModel = { ...selected, compat: { ...selected.compat, supportsMidConvoEffort: false } };
+			requestRouteChecks.set(requestModel, assertRoute);
 			const transform = previous?.onPayload ?? agent.onPayload;
 			return {
 				...update,
-				// Don't replay historical configuration_update efforts or save the ordinary
-				// preference as the provider effort actually used for this response.
-				model: { ...selected, compat: { ...selected.compat, supportsMidConvoEffort: false } },
+				model: requestModel,
 				onPayload: async (payload: unknown, model: Model<Api>) => {
-					const body = (await transform?.(payload, model)) ?? payload;
+					const transformed = await transform?.(payload, model);
+					const body = transformed === undefined ? payload : transformed;
 					signal?.throwIfAborted();
 					// Keep the snapshot of this inference if the user changes their selection
 					// while auth or a payload hook is awaiting. Only the next one switches.
-					// Authentication may supply a different endpoint after model selection.
-					if (!getPersistentCapability(model)) {
-						if (active === this.active) this.set(false);
-						throw new Error("实际使用的模型通道不支持持续模式，已关闭。请检查模型设置。");
-					}
+					// Authentication or an extension can change the request after selection.
+					assertRoute(model);
 					const before = active.deadline;
-					const rendered = active.request(body, model);
+					let rendered: ReturnType<PersistentWindow["request"]>;
+					try {
+						rendered = active.request(body, model);
+					} catch (error) {
+						if (active === this.active) this.set(false);
+						throw error;
+					}
 					if (active === this.active && active.deadline !== before) this.onChange?.();
 					return rendered;
 				},
@@ -153,7 +181,11 @@ export class PersistentSession {
 			throw new Error("当前模型不支持持续模式，请先切换到支持的模型。");
 		}
 		if (enabled === !!this.active) return;
-		this.session.appendCustomEntry(STATE, { sessionId: this.session.getSessionId(), enabled }, { durable: true });
+		this.session.appendCustomEntry(
+			STATE,
+			{ sessionId: this.session.getSessionId(), fileKey: sessionFileKey(this.session), enabled },
+			{ durable: true },
+		);
 		this.cancelWarm?.();
 		this.active = enabled ? this.openWindow() : undefined;
 		this.wake();
@@ -297,9 +329,20 @@ class PersistentWindow {
 			!record(body) ||
 			body.model !== model.id ||
 			!Array.isArray(body.input) ||
+			body.input.length === 0 ||
+			body.tool_choice === "none" ||
+			body.stream === false ||
+			body.input.some(
+				(item: unknown) =>
+					record(item) &&
+					item.type === "configuration_update" &&
+					record(item.reasoning) &&
+					item.reasoning.effort !== undefined &&
+					item.reasoning.effort !== "disabled",
+			) ||
 			(body.tools !== undefined && !Array.isArray(body.tools))
 		) {
-			throw new Error("模型请求已改变，无法使用持续模式。请检查模型和扩展设置。");
+			throw new Error("模型请求已改变，持续模式已关闭。请检查模型和扩展设置。");
 		}
 		const tools: unknown[] = body.tools ?? [];
 		const input: unknown[] = body.input;
@@ -314,7 +357,7 @@ class PersistentWindow {
 					item.tools.some(reserved),
 			)
 		) {
-			throw new Error("扩展已经声明了同名的 clock 工具组，请停用冲突的扩展再试。");
+			throw new Error("扩展声明了同名的 clock 工具组，持续模式已关闭。请停用冲突的扩展再试。");
 		}
 		const clock = {
 			type: "namespace",

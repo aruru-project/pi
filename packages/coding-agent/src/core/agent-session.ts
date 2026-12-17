@@ -24,7 +24,6 @@ import {
 	type AgentToolCallOutcome,
 	type PrepareNextTurnContext,
 	runToolCall,
-	type StreamFn,
 	type ThinkingLevel,
 } from "@earendil-works/pi-agent-core";
 import { contentText, getCurrentSystemMessage, getCurrentTools, retryDelayMs } from "@earendil-works/pi-ai";
@@ -115,7 +114,7 @@ import { NestedToolCallRunner } from "./nested-tool-calls.ts";
 import { PersistentSession } from "./persistent.ts";
 import { expandPromptTemplate, type PromptTemplate } from "./prompt-templates.ts";
 import type { ResourceExtensionPaths, ResourceLoader } from "./resource-loader.ts";
-import { appendSessionMessage } from "./session-agent.ts";
+import { appendSessionMessage, runtimeStreamFunctions } from "./session-agent.ts";
 import { exportSessionToJsonl } from "./session-export.ts";
 import {
 	type BranchSummaryEntry,
@@ -155,18 +154,6 @@ import {
 	VIRTUAL_MODEL_STATE_ENTRY,
 	type VirtualModelStateData,
 } from "./virtual-models.ts";
-
-/**
- * Stream functions that resolve auth through a given ModelRuntime themselves, such as the one
- * createAgentSession installs. Summaries sent through them must not pass pre-resolved credentials:
- * the runtime would take them as an explicit API key instead of the stored OAuth login (#11520).
- */
-const runtimeStreamFunctions = new WeakMap<StreamFn, ModelRuntime>();
-
-/** Mark `streamFn` as resolving auth through `modelRuntime` on its own. */
-export function markRuntimeStreamFunction(streamFn: StreamFn, modelRuntime: ModelRuntime): void {
-	runtimeStreamFunctions.set(streamFn, modelRuntime);
-}
 
 // ============================================================================
 // Skill Block Parsing
@@ -1507,7 +1494,8 @@ export class AgentSession {
 
 	/** Current model (may be undefined if not yet selected) */
 	get model(): Model<any> | undefined {
-		return this.agent.state.model;
+		const model = this.agent.state.model;
+		return runtimeStreamFunctions.get(this.agent.streamFunction)?.streamModel(model) ?? model;
 	}
 
 	/** Current thinking level */

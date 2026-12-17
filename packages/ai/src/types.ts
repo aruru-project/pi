@@ -908,6 +908,8 @@ export interface Model<TApi extends Api> extends BaseModel<TApi> {
 	 * `type` directly.
 	 */
 	type?: "chat";
+	/** An extension handles this model's requests instead of the built-in transport. */
+	extensionStream?: true;
 	reasoning: boolean;
 	/**
 	 * Maps pi thinking levels to provider/model-specific values.

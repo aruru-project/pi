@@ -558,6 +558,11 @@ function rawModelHeaders(
 	return Object.keys(headers).length > 0 ? headers : undefined;
 }
 
+/** Only the API registered with the forwarding function is actually intercepted. */
+export function extensionStreamFor(api: Api, extension: ProviderConfigInput | undefined) {
+	return extension?.api === api ? extension.streamSimple : undefined;
+}
+
 export function validateExtensionProvider(
 	providerId: string,
 	base: Provider | undefined,
@@ -621,9 +626,8 @@ export function composeModelProvider(
 		lazyStream(
 			model,
 			async () => {
-				if (extension?.streamSimple && model.api === extension.api) {
-					return extension.streamSimple(model, context, options as SimpleStreamOptions);
-				}
+				const forward = extensionStreamFor(model.api, extension);
+				if (forward) return forward.call(extension, model, context, options as SimpleStreamOptions);
 				if (base && supportsBaseApi(model)) {
 					return simple
 						? base.streamSimple(model, context, options as SimpleStreamOptions)
