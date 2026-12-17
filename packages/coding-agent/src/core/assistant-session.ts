@@ -25,6 +25,7 @@ import {
 } from "./assistant-handoff.ts";
 import { type AssistantToolModules, AssistantTools } from "./assistant-tools.ts";
 import { convertToLlm } from "./messages.ts";
+import { PersistentSession } from "./persistent.ts";
 import { appendSessionMessage, createSessionAgent, type SessionServices } from "./session-agent.ts";
 import { canRetryReply, SessionRetry, type SessionRetryEvent } from "./session-retry.ts";
 import { SessionToolHooks } from "./session-tool-hooks.ts";
@@ -60,6 +61,7 @@ export class AssistantSession {
 	private readonly options: AssistantSessionOptions;
 	private readonly agent: Agent;
 	private readonly retry: SessionRetry;
+	readonly persistent: PersistentSession;
 	readonly handoff: Handoff;
 	private contextReady = false;
 	private forgottenSeen = new Set<string>();
@@ -127,6 +129,7 @@ export class AssistantSession {
 			() => this.extensions.current,
 			() => this.model,
 		);
+		this.persistent = new PersistentSession(this.agent, this.session, () => this.model);
 		this.agent.subscribe((event) => this.observe(event));
 	}
 
@@ -247,6 +250,7 @@ export class AssistantSession {
 			}
 		}
 		this.running = undefined;
+		this.persistent.settled();
 		this.stopRequested = false;
 		this.retry.end(false, error);
 		this.options.onEvent({ type: "agent_settled", aborted, ...(error === undefined ? {} : { error }) });
@@ -478,6 +482,7 @@ export class AssistantSession {
 		// metadata keeps the same leading context; full manuals enter only through the read tool.
 		const { text, changed } = await this.options.opening();
 		if (!changed && this.contextReady) return;
+		this.persistent.contextChanged();
 		const opening = createInitialSystemMessage(text, this.tools.map(toToolDeclaration));
 		// Older sessions keep Dock's retired step-limit instructions on disk, not in new model requests.
 		const conversation = this.session

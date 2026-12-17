@@ -113,6 +113,7 @@ import { type BashExecutionMessage, type CustomMessage, convertToLlm } from "./m
 import { ModelRegistry } from "./model-registry.ts";
 import type { ModelRuntime } from "./model-runtime.ts";
 import { NestedToolCallRunner } from "./nested-tool-calls.ts";
+import { PersistentSession } from "./persistent.ts";
 import { expandPromptTemplate, type PromptTemplate } from "./prompt-templates.ts";
 import type { ResourceExtensionPaths, ResourceLoader } from "./resource-loader.ts";
 import { appendSessionMessage } from "./session-agent.ts";
@@ -436,6 +437,7 @@ function getNextCycleIndex(
 export class AgentSession {
 	readonly agent: Agent;
 	readonly sessionManager: SessionManager;
+	readonly persistent: PersistentSession;
 	readonly settingsManager: SettingsManager;
 
 	private _scopedModels: Array<{ model: Model<any>; thinkingLevel?: ThinkingLevel }>;
@@ -589,6 +591,12 @@ export class AgentSession {
 		this._installAgentBoundaryHooks();
 		this._installHiddenDeclarationsProjection();
 		this._installAgentForcedPromptProjection();
+		this.persistent = new PersistentSession(
+			this.agent,
+			this.sessionManager,
+			() => this.model,
+			() => this._cacheWarmer?.cancel(),
+		);
 
 		this._buildRuntime({
 			activeToolNames: this._initialActiveToolNames,
@@ -1042,8 +1050,13 @@ export class AgentSession {
 	private _commitBoundaryDrafts(drafts: SessionBoundaryDraft[]): void {
 		const appended = this._applyBoundaryDrafts(this.sessionManager, drafts);
 		this._refreshFinalizedContext();
-		if (appended.some((entry) => entry.type === "compaction")) cleanupSessionResources(this.sessionId);
+		if (appended.some((entry) => entry.type === "compaction")) this._contextReplaced();
 		for (const entry of appended) this._emit({ type: "entry_appended", entry });
+	}
+
+	private _contextReplaced(): void {
+		this.persistent.contextChanged();
+		cleanupSessionResources(this.sessionId);
 	}
 
 	private _reportInvalidBoundaryContinuation(event: "turn_end" | "agent_before_settle"): void {
@@ -1095,6 +1108,7 @@ export class AgentSession {
 	}
 
 	private async _emitAgentSettled(): Promise<void> {
+		this.persistent.settled();
 		this._cacheWarmer?.onAgentSettled();
 		this._isAgentRunActive = false;
 		this._isEmittingAgentSettled = true;
@@ -1796,14 +1810,21 @@ export class AgentSession {
 	private _installHiddenDeclarationsProjection(): void {
 		const previousTransformContext = this.agent.transformContext;
 		this.agent.transformContext = async (messages, signal) => {
-			const transformed = previousTransformContext ? await previousTransformContext(messages, signal) : messages;
+			const transformed = this.persistent.projectLegacy(
+				previousTransformContext ? await previousTransformContext(messages, signal) : messages,
+			);
 			const hidden = this._hiddenDeclarations;
-			if (hidden.size === 0) return transformed;
+			if (hidden.size === 0 && !this._allowedTools && !this._excludedTools) return transformed;
+			// Providers which accumulate tool declarations cannot remove them on replay.
+			// A copied transcript may have had a broader loadout. Leave calls and results
+			// intact, but never advertise tools outside this session's authority.
+			const visible = ({ name }: { name: string }) =>
+				!hidden.has(name) && this._isAllowedTool(name) && this._isActivatable(name);
 			return transformed.map((message) => {
 				if (message.role !== "system" || (!message.toolsAdded && !message.toolsRemoved)) return message;
 				const { toolsAdded, toolsRemoved, ...rest } = message;
-				const added = toolsAdded?.filter((tool) => !hidden.has(tool.name)) ?? [];
-				const removed = toolsRemoved?.filter((tool) => !hidden.has(tool.name)) ?? [];
+				const added = toolsAdded?.filter(visible) ?? [];
+				const removed = toolsRemoved?.filter(visible) ?? [];
 				return {
 					...rest,
 					...(added.length > 0 ? { toolsAdded: added } : {}),
@@ -1841,9 +1862,11 @@ export class AgentSession {
 		this._restoredToolNames.clear();
 		// All system messages on the branch, including those before a compaction. Compaction snapshots
 		// are derived from these, so replaying them gives the current loadout.
-		const systemMessages = this.sessionManager
-			.getBranch()
-			.flatMap((entry) => (entry.type === "message" && entry.message.role === "system" ? [entry.message] : []));
+		const systemMessages = this.persistent.projectLegacy(
+			this.sessionManager
+				.getBranch()
+				.flatMap((entry) => (entry.type === "message" && entry.message.role === "system" ? [entry.message] : [])),
+		);
 		// No recorded loadout: keep the current tools.
 		if (systemMessages.length === 0) return;
 		// Tools the branch ever added or removed. Removed tools stay inactive.
@@ -2590,6 +2613,7 @@ export class AgentSession {
 		previousModel: Model<any> | undefined,
 		source: "set" | "cycle" | "restore",
 	): Promise<void> {
+		this.persistent.modelChanged();
 		if (modelsAreEqual(previousModel, nextModel)) return;
 		await this._extensionRunner.emit({
 			type: "model_select",
@@ -2989,7 +3013,7 @@ export class AgentSession {
 			this.sessionManager.appendCompaction(summary, firstKeptEntryId, tokensBefore, details, fromExtension, usage);
 			const newEntries = this.sessionManager.getEntries();
 			this._refreshFinalizedContext();
-			cleanupSessionResources(this.sessionId);
+			this._contextReplaced();
 			const estimatedTokensAfter = estimateMessagesTokens(this.sessionManager.buildSessionProjection().messages);
 
 			// Get the saved compaction entry for the extension event
@@ -3316,7 +3340,7 @@ export class AgentSession {
 			this.sessionManager.appendCompaction(summary, firstKeptEntryId, tokensBefore, details, fromExtension, usage);
 			const newEntries = this.sessionManager.getEntries();
 			this._refreshFinalizedContext();
-			cleanupSessionResources(this.sessionId);
+			this._contextReplaced();
 			const estimatedTokensAfter = estimateMessagesTokens(this.sessionManager.buildSessionProjection().messages);
 
 			// Get the saved compaction entry for the extension event
@@ -3496,6 +3520,7 @@ export class AgentSession {
 		}
 
 		this.agent.state.model = refreshedModel;
+		this.persistent.modelChanged();
 	}
 
 	private _bindExtensionCore(runner: ExtensionRunner): void {
@@ -4225,7 +4250,7 @@ export class AgentSession {
 
 			// Update finalized context from the canonical session projection.
 			this._refreshFinalizedContext();
-			cleanupSessionResources(this.sessionId);
+			this._contextReplaced();
 			this._restoreToolsFromTranscript();
 
 			// The selected context is installed; session_tree handlers may now prompt or navigate again.

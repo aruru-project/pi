@@ -248,7 +248,13 @@ async function runLoop(
 			}
 
 			// Stream assistant response
-			const message = await streamAssistantResponse(currentContext, config, signal, emit, streamFunction);
+			const message = await streamAssistantResponse(
+				currentContext,
+				requestUpdate?.onPayload ? { ...config, onPayload: requestUpdate.onPayload } : config,
+				signal,
+				emit,
+				streamFunction,
+			);
 			newMessages.push(message);
 
 			if (message.stopReason === "error" || message.stopReason === "aborted") {
@@ -512,6 +518,12 @@ async function failToolCallsFromTruncatedMessage(
 	return { messages, terminate: false };
 }
 
+/** A call in a reserved namespace must never reach a same-name tool in the ordinary loadout. */
+function resolveTool(context: AgentContext, call: AgentToolCall) {
+	const scoped = call.namespace === undefined ? undefined : context.toolNamespaces?.get(call.namespace);
+	return (scoped ?? context.tools)?.find((tool) => tool.name === call.name);
+}
+
 /**
  * Execute tool calls from an assistant message.
  */
@@ -524,7 +536,7 @@ async function executeToolCalls(
 ): Promise<ExecutedToolCallBatch> {
 	const toolCalls = assistantMessage.content.filter((c) => c.type === "toolCall");
 	const hasSequentialToolCall = toolCalls.some(
-		(tc) => currentContext.tools?.find((t) => t.name === tc.name)?.executionMode === "sequential",
+		(tc) => resolveTool(currentContext, tc)?.executionMode === "sequential",
 	);
 	if (config.toolExecution === "sequential" || hasSequentialToolCall) {
 		return executeToolCallsSequential(currentContext, assistantMessage, toolCalls, config, signal, emit);
@@ -711,7 +723,7 @@ async function prepareToolCall(
 	toolCall: AgentToolCall,
 	config: ToolCallHooks,
 	signal: AbortSignal | undefined,
-	tools: readonly AgentTool<any>[] = currentContext.tools ?? [],
+	tools?: readonly AgentTool[],
 ): Promise<PreparedToolCall | ImmediateToolCallOutcome> {
 	// Once aborted, skip preparation and the hooks; callers still record this result, so no call
 	// is left without one (#9986).
@@ -722,7 +734,7 @@ async function prepareToolCall(
 			isError: true,
 		};
 	}
-	const tool = tools.find((t) => t.name === toolCall.name);
+	const tool = tools ? tools.find((t) => t.name === toolCall.name) : resolveTool(currentContext, toolCall);
 	if (!tool) {
 		return {
 			kind: "immediate",

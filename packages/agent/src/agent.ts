@@ -314,9 +314,13 @@ export class Agent {
 		return this.followUpQueue.mode;
 	}
 
+	/** Interrupt tools waiting for new input, after that input has entered the steering queue. */
+	onSteer?: () => void;
+
 	/** Queue a message to be injected after the current assistant turn finishes. */
 	steer(message: AgentMessage): void {
 		this.steeringQueue.enqueue(message);
+		this.onSteer?.();
 	}
 
 	/** Queue a message to run only after the agent would otherwise stop. */
@@ -343,6 +347,11 @@ export class Agent {
 	/** Remove only the selected inputs, leaving the others in their original queues and order. */
 	takeQueuedMessages(select: (message: AgentMessage) => boolean): AgentMessage[] {
 		return [...this.steeringQueue.take(select), ...this.followUpQueue.take(select)];
+	}
+
+	/** Follow-ups are for after the current reply and must not interrupt a wait. */
+	hasSteeringMessages(): boolean {
+		return this.steeringQueue.hasItems();
 	}
 
 	/** Returns true when either queue still contains pending messages. */

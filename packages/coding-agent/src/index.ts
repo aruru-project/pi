@@ -270,6 +270,7 @@ export type {
 	ResolvedResource,
 } from "./core/package-manager.ts";
 export { DefaultPackageManager } from "./core/package-manager.ts";
+export { getPersistentCapability, type PersistentStatus } from "./core/persistent.ts";
 export type {
 	ResourceCollision,
 	ResourceDiagnostic,

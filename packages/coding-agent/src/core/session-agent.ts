@@ -117,7 +117,10 @@ export function createSessionAgent(options: SessionAgentOptions): Agent {
 			// shallow-copy the messages array or refresh the model object without changing
 			// the provider request, so top-level object identity is not a valid cache key.
 			if (coding && options?.sessionId === sessionManager.getSessionId()) {
-				coding.cacheWarmer.start({ model, context, options: requestOptions }, cacheContextIsCurrent(model));
+				// A per-inference payload hook (e.g. Persistent time observations) is not
+				// replayable. In particular, do not make model calls while the session sleeps.
+				if (options.onPayload !== agent.onPayload) coding.cacheWarmer.cancel();
+				else coding.cacheWarmer.start({ model, context, options: requestOptions }, cacheContextIsCurrent(model));
 			}
 			return modelRuntime.streamSimple(model, context, requestOptions);
 		},

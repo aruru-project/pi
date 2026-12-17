@@ -177,7 +177,10 @@ export interface PrepareRequestContext {
 }
 
 /** Replacement runtime state for the provider request being prepared. */
-export type AgentRequestUpdate = Omit<AgentLoopTurnUpdate, "messages">;
+export type AgentRequestUpdate = Omit<AgentLoopTurnUpdate, "messages"> & {
+	/** Payload hook for this inference only, replacing the loop's default. */
+	onPayload?: SimpleStreamOptions["onPayload"];
+};
 
 /**
  * Called immediately before every conversational provider request, including the first.
@@ -516,6 +519,8 @@ export interface AgentContext {
 	messages: AgentMessage[];
 	/** Tools available for execution in this run. */
 	tools?: AgentTool<any>[];
+	/** Provider namespaces declared per request, outside the transcript loadout. No bare-name fallback for these. */
+	toolNamespaces?: ReadonlyMap<string, readonly AgentTool[]>;
 }
 
 /**
