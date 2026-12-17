@@ -17,7 +17,6 @@ import { readFileSync } from "node:fs";
 import { basename, dirname } from "node:path";
 import {
 	type Agent,
-	type AgentContext,
 	type AgentEvent,
 	type AgentMessage,
 	type AgentState,
@@ -495,7 +494,7 @@ export class AgentSession {
 	private _turnIndex = 0;
 	private readonly _entryIdsByMessage = new WeakMap<object, string>();
 	private readonly _boundaryDispatchedMessages = new WeakSet<object>();
-	private _lastAssistantMessage: AssistantMessage | undefined;
+	private _lastRunResult: AssistantMessage | "endedByHook" | undefined;
 	private _selectionAtRequest?: Model<string>;
 	private _lastActivityOutcome: AgentActivityOutcome = "completed";
 	private _isBeforeSettle = false;
@@ -807,15 +806,15 @@ export class AgentSession {
 		);
 	}
 
-	private async _compactBeforeNextAssistantResponse(context: AgentContext): Promise<AgentContext> {
+	private async _compactBeforeNextAssistantResponse(): Promise<AgentMessage[]> {
 		const projection = this.sessionManager.buildSessionProjection();
 		// A virtual selection is checked in prepareRequest, against the model the request is routed to.
 		const model = this.model;
 		if (!model || isVirtualModel(model) || !this._exceedsCompactionThreshold(model, projection)) {
-			return { ...context, messages: projection.messages };
+			return projection.messages;
 		}
 		await this._runAutoCompaction("threshold", false);
-		return { ...context, messages: this.sessionManager.buildSessionProjection().messages };
+		return this.sessionManager.buildSessionProjection().messages;
 	}
 
 	private _installAgentRequestProjection(): void {
@@ -883,7 +882,11 @@ export class AgentSession {
 		toolResults: ToolResultMessage[],
 	): Promise<boolean> {
 		this._lastActivityOutcome =
-			message.stopReason === "aborted" ? "aborted" : message.stopReason === "error" ? "error" : "completed";
+			this.agent.signal?.aborted || message.stopReason === "aborted"
+				? "aborted"
+				: message.stopReason === "error"
+					? "error"
+					: "completed";
 		const messageEntryId = this._findPersistedMessageEntryId(message);
 		if (!this._extensionRunner.hasHandlers("turn_end")) return false;
 		if (!messageEntryId) {
@@ -937,7 +940,9 @@ export class AgentSession {
 				? async (_turn: PrepareNextTurnContext, signal?: AbortSignal) => await this.agent.prepareNextTurn?.(signal)
 				: undefined);
 		this.agent.prepareNextTurnWithContext = async (turn, signal) => {
-			const context = await this._compactBeforeNextAssistantResponse(turn.context);
+			if (signal?.aborted) return undefined;
+			const context = { ...turn.context, messages: await this._compactBeforeNextAssistantResponse() };
+			if (signal?.aborted) return undefined;
 			const previousSnapshot = await previousPrepareNextTurnWithContext?.({ ...turn, context }, signal);
 			const nextContext = previousSnapshot?.context ?? context;
 			const runOptions = this._runSystemPromptOptions ?? this._baseSystemPromptOptions;
@@ -1187,7 +1192,13 @@ export class AgentSession {
 
 		// Emit to extensions first, then notify public listeners.
 		await this._emitExtensionEvent(event);
-		this._emit(event.type === "agent_end" ? { ...event, willRetry: this._willRetryAfterAgentEnd(event) } : event);
+		if (event.type === "agent_end") {
+			if (this.agent.signal?.aborted) this._agentRunAbortRequested = true;
+			if (event.endedByHook) this._lastRunResult = "endedByHook";
+			this._emit({ type: "agent_end", messages: event.messages, willRetry: this._willRetryAfterAgentEnd(event) });
+		} else {
+			this._emit(event);
+		}
 
 		// Handle session persistence
 		if (event.type === "message_end") {
@@ -1197,7 +1208,8 @@ export class AgentSession {
 
 			if (event.message.role === "assistant") {
 				const assistantMsg = event.message as AssistantMessage;
-				this._lastAssistantMessage = assistantMsg;
+				this._lastRunResult = assistantMsg;
+				if (assistantMsg.stopReason === "aborted") this._agentRunAbortRequested = true;
 				// A late reply records its own physical model. Keep a selection made after
 				// the request ahead of it on resume, without pinning ordinary routed replies.
 				const selected = this.model;
@@ -1216,7 +1228,7 @@ export class AgentSession {
 
 				// Reset retry counter immediately on successful assistant response
 				// This prevents accumulation across multiple LLM calls within a turn
-				if (assistantMsg.stopReason !== "error") this._retry.end(true);
+				if (!this._agentRunAbortRequested && assistantMsg.stopReason !== "error") this._retry.end(true);
 			}
 		}
 
@@ -1443,6 +1455,7 @@ export class AgentSession {
 	 * Call this when completely done with the session.
 	 */
 	dispose(): void {
+		if (this._isAgentRunActive) this._agentRunAbortRequested = true;
 		try {
 			this.abortRetry();
 			this.abortCompaction();
@@ -1925,17 +1938,19 @@ export class AgentSession {
 	// =========================================================================
 
 	/**
-	 * Start a run from a user or custom message. The session counts as busy from here on, so
+	 * Start a run from a user or custom message or pending input. The session counts as busy from here on, so
 	 * messages sent while before_agent_start handlers run are queued into this run instead of
 	 * starting another, and an abort requested meanwhile aborts the run as soon as it exists.
 	 * @param onStarted Called once the run's messages are prepared, before the first request.
 	 */
-	private async _startRun(trigger: BeforeAgentStartTrigger, onStarted?: () => void): Promise<void> {
+	private async _startRun(trigger: BeforeAgentStartTrigger | "queue", onStarted?: () => void): Promise<void> {
 		this._isAgentRunActive = true;
 		this._agentRunAbortRequested = false;
-		let messages: AgentMessage[];
+		let messages: AgentMessage[] | undefined;
 		try {
-			messages = await this._prepareRun(trigger);
+			// Queued input already passed the input hooks. Keep it retractable through compaction.
+			if (trigger === "queue") await this._compactBeforeNextAssistantResponse();
+			else messages = await this._prepareRun(trigger);
 		} catch (error) {
 			this._isAgentRunActive = false;
 			this._flushPendingBashMessages();
@@ -1956,19 +1971,37 @@ export class AgentSession {
 		// are dropped, so a tool that never registers does not stay pending.
 		this._pendingToolNames.clear();
 		try {
-			await this.agent.prompt(messages);
+			if (!this._unsubscribeAgent) return;
+			if (messages) {
+				await this.agent.prompt(messages);
+			} else {
+				if (this._agentRunAbortRequested || !this.agent.hasQueuedMessages()) return;
+				await this.agent.continue({ from: "queue" });
+			}
 			while (!this._agentRunAbortRequested) {
-				if (await this._handlePostAgentRun()) {
-					if (this._agentRunAbortRequested) break;
-					await this.agent.continue();
-					continue;
-				}
-				if (this._agentRunAbortRequested || !(await this._runBeforeSettleBoundary())) break;
+				const result = this._lastRunResult;
+				this._lastRunResult = undefined;
+				const ended = result === "endedByHook";
+				const resume = ended ? this.agent.hasQueuedMessages() : await this._handlePostAgentRun(result);
+				if (!resume && (this._agentRunAbortRequested || !(await this._runBeforeSettleBoundary()))) break;
 				if (this._agentRunAbortRequested) break;
-				await this.agent.continue();
+
+				// An explicit end (e.g. a child returning its result) leaves a tool result at
+				// the tail. Only prepare another request for new input or a boundary decision.
+				const fromQueue = ended && this.agent.hasQueuedMessages();
+				if (ended) await this._compactBeforeNextAssistantResponse();
+				if (this._agentRunAbortRequested) break;
+				await this.agent.continue(fromQueue ? { from: "queue" } : undefined);
 			}
 		} finally {
-			if (this._agentRunAbortRequested) this._retry.cancelled();
+			if (this._agentRunAbortRequested) {
+				this._retry.cancelled();
+				// The last tool has settled. Save accepted mail without waking the stopped run.
+				for (const message of this.agent.takeQueuedMessages((message) => message.role === "custom")) {
+					if (message.role === "custom") this._pendingCustomMessages.push(message);
+				}
+			}
+			this._lastRunResult = undefined;
 			this._failedResponse = undefined;
 			this._runSystemPromptOptions = undefined;
 			this._flushPendingBashMessages();
@@ -2036,9 +2069,7 @@ export class AgentSession {
 		return messages;
 	}
 
-	private async _handlePostAgentRun(): Promise<boolean> {
-		const message = this._lastAssistantMessage;
-		this._lastAssistantMessage = undefined;
+	private async _handlePostAgentRun(message: AssistantMessage | undefined): Promise<boolean> {
 		if (this._agentRunAbortRequested) {
 			this._retry.cancelled();
 			return false;
@@ -2397,7 +2428,6 @@ export class AgentSession {
 	 */
 	private async _queueSteer(text: string, images?: ImageContent[]): Promise<void> {
 		this._steeringMessages.push(text);
-		this._emitQueueUpdate();
 		const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
 		if (images) {
 			content.push(...images);
@@ -2405,6 +2435,8 @@ export class AgentSession {
 		const message: AgentMessage = { role: "user", content, timestamp: Date.now() };
 		if (images?.length) this._queuedMessagesWithImages.add(message);
 		this.agent.steer(message);
+		// A queue_update subscriber can immediately take this draft back.
+		this._emitQueueUpdate();
 	}
 
 	/**
@@ -2412,7 +2444,6 @@ export class AgentSession {
 	 */
 	private async _queueFollowUp(text: string, images?: ImageContent[]): Promise<void> {
 		this._followUpMessages.push(text);
-		this._emitQueueUpdate();
 		const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
 		if (images) {
 			content.push(...images);
@@ -2420,6 +2451,7 @@ export class AgentSession {
 		const message: AgentMessage = { role: "user", content, timestamp: Date.now() };
 		if (images?.length) this._queuedMessagesWithImages.add(message);
 		this.agent.followUp(message);
+		this._emitQueueUpdate();
 	}
 
 	/** Replace a queued user message's images in place with normalized ones, appending hints to its text. */
@@ -2570,7 +2602,7 @@ export class AgentSession {
 	}
 
 	/**
-	 * Clear all queued messages and return them.
+	 * Return queued user drafts, leaving custom messages in their original queues.
 	 * Useful for restoring to editor when user aborts.
 	 * @returns Object with steering and followUp arrays
 	 */
@@ -2579,7 +2611,7 @@ export class AgentSession {
 		const followUp = [...this._followUpMessages];
 		this._steeringMessages = [];
 		this._followUpMessages = [];
-		this.agent.clearAllQueues();
+		this.agent.takeQueuedMessages((message) => message.role === "user");
 		this._emitQueueUpdate();
 		return { steering, followUp };
 	}
@@ -2604,9 +2636,11 @@ export class AgentSession {
 	}
 
 	/**
-	 * Abort current operation and wait for agent to become idle.
+	 * Abort the current operation. Unretracted user input can start a fresh run;
+	 * shutdown and manual compaction hold the queue instead.
 	 */
-	async abort(): Promise<void> {
+	async abort(options?: { queue: "hold" }): Promise<void> {
+		const startQueued = options?.queue !== "hold" && this._isAgentRunActive && this.pendingMessageCount > 0;
 		if (this._isAgentRunActive) {
 			this._agentRunAbortRequested = true;
 		}
@@ -2616,6 +2650,17 @@ export class AgentSession {
 		if (this._isBeforeSettle) this._abortDuringBeforeSettle = true;
 		this.agent.abort();
 		await this.waitForIdle();
+
+		// Let the stopped run settle first, including its clock and pending mail. The next
+		// run needs its own signal and must start from input, never the old tool result.
+		if (
+			startQueued &&
+			this._unsubscribeAgent &&
+			this.isIdle &&
+			this.agent.hasQueuedMessages((m) => m.role === "user")
+		) {
+			await this._startRun("queue");
+		}
 	}
 
 	async waitForIdle(): Promise<void> {
@@ -2912,6 +2957,7 @@ export class AgentSession {
 	): Promise<CompactionResult> {
 		// Resolve the request only when Pi summarizes itself: routing may call models or fail.
 		const request = await this._getSummarizationRequestAuth(model, signal);
+		signal.throwIfAborted();
 		return compact(
 			preparation,
 			request.model,
@@ -2949,7 +2995,7 @@ export class AgentSession {
 	 * @param customInstructions Optional instructions for the compaction summary
 	 */
 	async compact(customInstructions?: string): Promise<CompactionResult> {
-		await this.abort();
+		await this.abort({ queue: "hold" });
 		this._compactionAbortController = new AbortController();
 		this._emit({ type: "compaction_start", reason: "manual" });
 		let fromExtension = false;
@@ -3279,6 +3325,8 @@ export class AgentSession {
 	 * @returns Whether the post-run loop should call `agent.continue()`
 	 */
 	private async _runAutoCompaction(reason: "overflow" | "threshold", willRetry: boolean): Promise<boolean> {
+		const runSignal = this.agent.signal;
+		if (this._agentRunAbortRequested || runSignal?.aborted) return false;
 		const model = this.model;
 		const settings = this.settingsManager.getCompactionSettings(model);
 		let abortController: AbortController | undefined;
@@ -3299,9 +3347,10 @@ export class AgentSession {
 
 			abortController = new AbortController();
 			this._autoCompactionAbortController = abortController;
+			const signal = runSignal ? AbortSignal.any([runSignal, abortController.signal]) : abortController.signal;
 			started = true;
 			this._emit({ type: "compaction_start", reason });
-			abortController.signal.throwIfAborted();
+			signal.throwIfAborted();
 
 			let extensionCompaction: CompactionResult | undefined;
 
@@ -3313,7 +3362,7 @@ export class AgentSession {
 					customInstructions: undefined,
 					reason,
 					willRetry,
-					signal: abortController.signal,
+					signal,
 				})) as SessionBeforeCompactResult | undefined;
 
 				if (extensionResult?.cancel) {
@@ -3326,7 +3375,7 @@ export class AgentSession {
 					fromExtension = true;
 				}
 			}
-			abortController.signal.throwIfAborted();
+			signal.throwIfAborted();
 
 			let summary: string;
 			let firstKeptEntryId: string;
@@ -3343,20 +3392,14 @@ export class AgentSession {
 				details = extensionCompaction.details;
 			} else {
 				// Shared default summary generator, also used by manual compaction.
-				const compactResult = await this._runDefaultCompaction(
-					preparation,
-					model,
-					undefined,
-					abortController.signal,
-					reason,
-				);
+				const compactResult = await this._runDefaultCompaction(preparation, model, undefined, signal, reason);
 				summary = compactResult.summary;
 				firstKeptEntryId = compactResult.firstKeptEntryId;
 				tokensBefore = compactResult.tokensBefore;
 				usage = compactResult.usage;
 				details = compactResult.details;
 			}
-			abortController.signal.throwIfAborted();
+			signal.throwIfAborted();
 
 			this.sessionManager.appendCompaction(summary, firstKeptEntryId, tokensBefore, details, fromExtension, usage);
 			const newEntries = this.sessionManager.getEntries();
@@ -3396,7 +3439,8 @@ export class AgentSession {
 			return this.agent.hasQueuedMessages();
 		} catch (error) {
 			const message = error instanceof Error ? error.message : "compaction failed";
-			const aborted = abortController?.signal.aborted === true || cancelledByExtension;
+			const aborted =
+				runSignal?.aborted === true || abortController?.signal.aborted === true || cancelledByExtension;
 			if (started) {
 				const errorMessage = aborted
 					? undefined
@@ -3954,6 +3998,9 @@ export class AgentSession {
 	 * Cancel in-progress retry.
 	 */
 	abortRetry(): void {
+		// Recovery already omitted the failed reply. A plain continuation would retry
+		// the original request even if only a follow-up was waiting.
+		if (this._retry.waiting) this._agentRunAbortRequested = true;
 		this._retry.abort();
 	}
 

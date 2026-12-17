@@ -61,6 +61,7 @@ describe("regression #9124: runtime disposal during tool execution", () => {
 
 		const prompt = runtime.session.prompt("run tool");
 		await toolStarted;
+		await runtime.session.followUp("Do not start this when exiting");
 		try {
 			await runtime.dispose();
 			// #9124: disposal itself must settle persistence; awaiting the prompt must not be necessary.

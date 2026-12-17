@@ -51,7 +51,9 @@ function text(request: Request): string {
 }
 
 const requests: Request[] = [];
-const replies: ("done" | "curr_time" | "sleep" | "short" | "error")[] = [];
+const aboveThreshold = { input_tokens: 183600, output_tokens: 17, total_tokens: 183617 };
+type Reply = "done" | "curr_time" | "sleep" | "short" | "error" | "overloaded";
+const replies: (Reply | { reply: Reply; usage: typeof aboveThreshold })[] = [];
 let dir: string;
 let runtime: ModelRuntime;
 let settings: SettingsManager;
@@ -65,7 +67,8 @@ class Socket extends EventTarget {
 
 	send(body: string): void {
 		const n = requests.push(JSON.parse(body));
-		const reply = replies.shift() ?? "done";
+		const scripted = replies.shift() ?? "done";
+		const { reply, usage } = typeof scripted === "string" ? { reply: scripted, usage: undefined } : scripted;
 		const item =
 			reply === "done"
 				? {
@@ -85,16 +88,22 @@ class Socket extends EventTarget {
 					};
 		const send = (event: object) => this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(event) }));
 		queueMicrotask(() => {
-			if (reply === "error") {
+			if (reply === "error" || reply === "overloaded") {
 				send({
 					type: "response.failed",
-					response: { status: "failed", error: { code: "invalid_request_error", message: "invalid request" } },
+					response: {
+						status: "failed",
+						error:
+							reply === "error"
+								? { code: "invalid_request_error", message: "invalid request" }
+								: { code: "server_error", message: "overloaded" },
+					},
 				});
 				return;
 			}
 			send({ type: "response.output_item.added", item, output_index: 0 });
 			send({ type: "response.output_item.done", item, output_index: 0 });
-			send({ type: "response.completed", response: { id: `resp_${n}`, status: "completed" } });
+			send({ type: "response.completed", response: { id: `resp_${n}`, status: "completed", usage } });
 		});
 	}
 
@@ -347,6 +356,179 @@ it("navigating to a Work message does not offer to resend it as the owner's word
 		expect((await session.navigateTree(incoming)).editorText).toBeUndefined();
 		expect(manager.getLeafId()).toBe(incoming);
 	}
+});
+
+function endAfterTool(session: AgentSession) {
+	const finish = session.agent.finishTurn;
+	session.agent.finishTurn = async (turn, signal) => {
+		const decision = await finish?.(turn, signal);
+		return decision ?? (turn.toolResults.length ? { action: "end" } : undefined);
+	};
+}
+
+async function sleepAboveThreshold(onReady?: (session: AgentSession) => void) {
+	settings = SettingsManager.inMemory({ compaction: { reserveTokens: 16384, keepRecentTokens: 10 } });
+	const session = await coding();
+	session.persistent.set(true);
+	await session.prompt("Earlier work that can be summarized");
+	onReady?.(session);
+	replies.push({ reply: "sleep", usage: aboveThreshold });
+	const run = session.prompt("Check the progress of the job and wait for it");
+	await vi.waitFor(() => expect(session.persistent.status?.waitingUntil).toBeDefined());
+	return { session, run };
+}
+
+it("stopping a wait saves the tool result without starting a summary", async () => {
+	// A sleep response just over the threshold used to start a paid summary after Abort.
+	const { session, run } = await sleepAboveThreshold();
+	await session.abort();
+	await run;
+	expect(requests.map((request) => request.reasoning.effort)).toEqual(["disabled", "disabled"]);
+	expect(session.messages.filter((message) => message.role === "toolResult")).toMatchObject([
+		{ toolName: "sleep", toolCallId: "call_2|fc_2" },
+	]);
+});
+
+it("stopping a wait with a pending user follow-up starts only that task with a fresh budget", async () => {
+	const session = await coding();
+	session.persistent.set(true);
+	vi.spyOn(Date, "now").mockReturnValue(Date.parse("2026-10-01T08:00:00Z"));
+	const settled: boolean[] = [];
+	session.subscribe((event) => {
+		if (event.type === "agent_settled") settled.push(event.aborted);
+	});
+	replies.push("sleep");
+	const run = session.prompt("Monitor the job");
+	await vi.waitFor(() => expect(session.persistent.status?.waitingUntil).toBeDefined());
+	await session.followUp("Read the new report");
+	vi.mocked(Date.now).mockReturnValue(Date.parse("2026-10-01T09:00:00Z"));
+	await session.abort();
+	await run;
+	expect(settled).toEqual([true, false]);
+	expect(requests.slice(1).map(text)).toEqual([expect.stringContaining("Read the new report")]);
+	expect(text(requests[1])).toContain("2026-10-02 09:00:00 UTC");
+});
+
+it("taking back steering as a wait enters compaction keeps the draft out of history", async () => {
+	const { session, run } = await sleepAboveThreshold();
+	let returned: string[] | undefined;
+	session.subscribe((event) => {
+		if (event.type !== "compaction_start") return;
+		returned = session.clearQueue().steering;
+		void session.abort();
+	});
+	await session.steer("Take this back");
+	await run;
+	expect(returned).toEqual(["Take this back"]);
+	expect(session.messages.filter((message) => message.role === "user")).toHaveLength(2);
+	expect(requests).toHaveLength(2);
+});
+
+it("taking back drafts and stopping a wait keeps accepted mail after the tool result", async () => {
+	const { session, run } = await sleepAboveThreshold();
+	await session.followUp("Unsent draft");
+	await session.sendCustomMessage(
+		{ customType: "work", content: "Job succeeded", display: true },
+		{ triggerTurn: true, deliverAs: "followUp" },
+	);
+	expect(session.clearQueue()).toEqual({ steering: [], followUp: ["Unsent draft"] });
+	await session.abort();
+	await run;
+	const saved = session.sessionManager.buildSessionContext().messages;
+	expect(saved.filter((message) => message.role === "toolResult" || message.role === "custom")).toMatchObject([
+		{ role: "toolResult", toolName: "sleep", isError: true },
+		{ role: "custom", content: "Job succeeded" },
+	]);
+	expect(requests).toHaveLength(2);
+});
+
+it("stopping while a follow-up is being prepared keeps the mail and returns the draft", async () => {
+	settings = SettingsManager.inMemory({ compaction: { reserveTokens: 16384, keepRecentTokens: 10 } });
+	const session = await coding();
+	session.persistent.set(true);
+	await session.prompt("Earlier work that can be summarized");
+	replies.push("sleep", { reply: "done", usage: aboveThreshold });
+	const run = session.prompt("Wait here");
+	await vi.waitFor(() => expect(session.persistent.status?.waitingUntil).toBeDefined());
+	await session.sendCustomMessage(
+		{ customType: "work", content: "Job succeeded", display: true },
+		{ triggerTurn: true, deliverAs: "followUp" },
+	);
+	await session.followUp("Draft");
+	let returned: string[] | undefined;
+	session.subscribe((event) => {
+		if (event.type !== "compaction_start") return;
+		returned = session.clearQueue().followUp;
+		void session.abort();
+	});
+	session.persistent.wake();
+	await run;
+	expect(returned).toEqual(["Draft"]);
+	expect(session.messages.at(-1)).toMatchObject({ role: "custom", content: "Job succeeded" });
+});
+
+it("manual compaction stops the wait but keeps the draft and accepted mail", async () => {
+	const { session, run } = await sleepAboveThreshold();
+	await session.followUp("Keep for later");
+	await session.sendCustomMessage(
+		{ customType: "work", content: "Job finished", display: true },
+		{ triggerTurn: true, deliverAs: "followUp" },
+	);
+	await session.compact();
+	await run;
+	expect(session.clearQueue().followUp).toEqual(["Keep for later"]);
+	expect(session.sessionManager.getEntries()).toContainEqual(
+		expect.objectContaining({ type: "custom_message", content: "Job finished" }),
+	);
+	expect(requests.slice(2).every((request) => request.reasoning.effort === "high")).toBe(true);
+});
+
+it("an explicit end after a tool call defers compaction until the next prompt", async () => {
+	const { session, run } = await sleepAboveThreshold(endAfterTool);
+	session.persistent.wake();
+	await run;
+	expect(requests.map((request) => request.reasoning.effort)).toEqual(["disabled", "disabled"]);
+	await session.prompt("New assignment");
+	expect(requests[2].reasoning.effort).toBe("high");
+	expect(text(requests.at(-1)!)).toContain("New assignment");
+});
+
+it("answers a queued follow-up directly when a tool ends the assignment", async () => {
+	const session = await coding();
+	session.persistent.set(true);
+	replies.push("sleep");
+	endAfterTool(session);
+	const run = session.prompt("Deliver the report");
+	await vi.waitFor(() => expect(session.persistent.status?.waitingUntil).toBeDefined());
+	await session.followUp("Read the feedback");
+	session.persistent.wake();
+	await run;
+	expect(requests.slice(1).map(text)).toMatchObject([expect.stringContaining("Read the feedback")]);
+});
+
+it("cancelling a retry preserves follow-up mail without repeating the failed request", async () => {
+	settings = SettingsManager.inMemory({ retry: { enabled: true, maxRetries: 1, baseDelayMs: 1000 } });
+	const session = await coding();
+	session.persistent.set(true);
+	replies.push("overloaded");
+	const run = session.prompt("Monitor the job");
+	await vi.waitFor(() => expect(session.isRetrying).toBe(true));
+	await session.sendCustomMessage(
+		{ customType: "work", content: "Job failed", display: true },
+		{ triggerTurn: true, deliverAs: "followUp" },
+	);
+	let draft: string[] | undefined;
+	session.subscribe((event) => {
+		if (event.type === "queue_update" && event.steering.length) draft = session.clearQueue().steering;
+	});
+	await session.steer("Withdraw this");
+	session.abortRetry();
+	await run;
+	expect(draft).toEqual(["Withdraw this"]);
+	expect(requests).toHaveLength(1);
+	expect(session.messages.at(-1)).toMatchObject({ role: "custom", content: "Job failed" });
+	await session.prompt("New assignment");
+	expect(text(requests.at(-1)!)).not.toContain("Withdraw this");
 });
 
 it("compaction summarizes the ordinary conversation and the next request gets a fresh budget", async () => {

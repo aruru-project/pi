@@ -182,18 +182,21 @@ async function runLoop(
 	let config = initialConfig;
 	let lastCompletedTurn: PrepareNextTurnContext | undefined;
 	let explicitContinuation = false;
+	let queuedTurn = false;
 	// Check for steering messages at start (user may have typed while waiting)
-	let pendingMessages: AgentMessage[] = (await config.getSteeringMessages?.()) || [];
+	let pendingMessages: AgentMessage[] = signal?.aborted ? [] : (await config.getSteeringMessages?.()) || [];
 
 	// Outer loop: continues when queued follow-up messages arrive after agent would stop
-	while (true) {
+	turns: while (true) {
 		let hasMoreToolCalls = true;
 
 		// Inner loop: process tool calls and steering messages
 		while (hasMoreToolCalls || pendingMessages.length > 0) {
 			let preparedMessages: AgentMessage[] = [];
 			if (lastCompletedTurn) {
+				if (signal?.aborted) break turns;
 				const nextTurnSnapshot = await config.prepareNextTurn?.(lastCompletedTurn);
+				if (signal?.aborted) break turns;
 				if (nextTurnSnapshot) {
 					currentContext = nextTurnSnapshot.context ?? currentContext;
 					preparedMessages = nextTurnSnapshot.messages ?? [];
@@ -214,6 +217,14 @@ async function runLoop(
 				if (pendingMessages.length === 0) {
 					pendingMessages = (await config.getSteeringMessages?.()) || [];
 				}
+				if (queuedTurn) {
+					queuedTurn = false;
+					if (!signal?.aborted && pendingMessages.length === 0) {
+						pendingMessages = (await config.getFollowUpMessages?.()) || [];
+					}
+					// The only reason for another turn may have been a draft now taken back.
+					if (!explicitContinuation && pendingMessages.length === 0) break turns;
+				}
 				await emit({ type: "turn_start" });
 			}
 
@@ -226,14 +237,16 @@ async function runLoop(
 			}
 			pendingMessages = [];
 
-			const requestUpdate = await config.prepareRequest?.(
-				{
-					context: currentContext,
-					model: config.model,
-					thinkingLevel: config.reasoning ?? "off",
-				},
-				signal,
-			);
+			const requestUpdate = signal?.aborted
+				? undefined
+				: await config.prepareRequest?.(
+						{
+							context: currentContext,
+							model: config.model,
+							thinkingLevel: config.reasoning ?? "off",
+						},
+						signal,
+					);
 			if (requestUpdate) {
 				currentContext = requestUpdate.context ?? currentContext;
 				config = {
@@ -302,19 +315,29 @@ async function runLoop(
 			const decision = await config.finishTurn?.(lastCompletedTurn, signal);
 			await emit({ type: "turn_end", message, toolResults });
 
+			// Tool failures, including cancellation, are results. Finish the whole batch before
+			// stopping, but do not consume user input or prepare another (possibly paid) request.
+			if (signal?.aborted) break turns;
 			if (decision?.action === "end") {
-				await emit({ type: "agent_end", messages: newMessages });
+				await emit({ type: "agent_end", messages: newMessages, endedByHook: true });
 				return;
 			}
 
 			explicitContinuation = decision?.action === "continue";
-			pendingMessages = (await config.getSteeringMessages?.()) || [];
+			if (!config.hasQueuedMessages) pendingMessages = (await config.getSteeringMessages?.()) || [];
 			if (hasMoreToolCalls || pendingMessages.length > 0) {
 				explicitContinuation = false;
 			}
 		}
 
-		// Agent would stop here. Check for follow-up messages.
+		// Keep Agent input in its queues during compaction. Low-level callers without
+		// a preview must still poll the queues to decide whether to continue.
+		if (signal?.aborted) break;
+		if (config.hasQueuedMessages) {
+			queuedTurn = config.hasQueuedMessages();
+			if (queuedTurn || explicitContinuation) continue;
+			break;
+		}
 		const followUpMessages = (await config.getFollowUpMessages?.()) || [];
 		if (followUpMessages.length > 0) {
 			// Set as pending so inner loop processes them
@@ -333,6 +356,9 @@ async function runLoop(
 		break;
 	}
 
+	if (signal?.aborted && lastCompletedTurn?.toolResults.length) {
+		newMessages.push(await emitAbortedResponse(currentContext, config, emit));
+	}
 	await emit({ type: "agent_end", messages: newMessages });
 }
 
@@ -390,6 +416,36 @@ function withToolChanges(message: SystemMessage, { toolsAdded, toolsRemoved }: T
 	};
 }
 
+/** Record a cancelled request locally, including a stop during tool execution (#8409). */
+async function emitAbortedResponse(
+	context: AgentContext,
+	config: AgentLoopConfig,
+	emit: AgentEventSink,
+): Promise<AssistantMessage> {
+	const message: AssistantMessage = {
+		role: "assistant",
+		api: config.model.api,
+		model: config.model.id,
+		provider: config.model.provider,
+		content: [],
+		usage: {
+			input: 0,
+			output: 0,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 0,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		},
+		stopReason: "aborted",
+		errorMessage: "Operation aborted",
+		timestamp: Date.now(),
+	};
+	context.messages.push(message);
+	await emit({ type: "message_start", message });
+	await emit({ type: "message_end", message });
+	return message;
+}
+
 /**
  * Stream an assistant response from the LLM.
  * This is where AgentMessage[] gets transformed to Message[] for the LLM.
@@ -401,6 +457,7 @@ async function streamAssistantResponse(
 	emit: AgentEventSink,
 	streamFunction: StreamFn,
 ): Promise<AssistantMessage> {
+	if (signal?.aborted) return emitAbortedResponse(context, config, emit);
 	// Apply context transform if configured (AgentMessage[] → AgentMessage[])
 	let messages = context.messages;
 	if (config.transformContext) {
@@ -416,6 +473,7 @@ async function streamAssistantResponse(
 	const resolvedApiKey =
 		(config.getApiKey ? await config.getApiKey(config.model.provider) : undefined) || config.apiKey;
 
+	if (signal?.aborted) return emitAbortedResponse(context, config, emit);
 	const response = await streamFunction(config.model, llmContext, {
 		...config,
 		apiKey: resolvedApiKey,

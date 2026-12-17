@@ -157,7 +157,8 @@ describe("AgentSession concurrent prompt guard", () => {
 		await expect(session.steer("Steering message")).resolves.toBe("queued");
 		expect(session.pendingMessageCount).toBe(1);
 
-		// Cleanup
+		// Take the draft back before stopping, or it starts another waiting response.
+		expect(session.clearQueue().steering).toEqual(["Steering message"]);
 		await session.abort();
 		await firstPrompt.catch(() => {});
 	});
@@ -173,7 +174,7 @@ describe("AgentSession concurrent prompt guard", () => {
 		await expect(session.followUp("Follow-up message")).resolves.toBe("queued");
 		expect(session.pendingMessageCount).toBe(1);
 
-		// Cleanup
+		expect(session.clearQueue().followUp).toEqual(["Follow-up message"]);
 		await session.abort();
 		await firstPrompt.catch(() => {});
 	});
@@ -182,6 +183,7 @@ describe("AgentSession concurrent prompt guard", () => {
 		const model = getModel("anthropic", "claude-sonnet-4-6")!;
 		let abortSignal: AbortSignal | undefined;
 		let sawSteeringMessage = false;
+		let steeringSignal: AbortSignal | undefined;
 		let lastInputSource: string | undefined;
 		const queueEvents: Array<{ steering: readonly string[]; followUp: readonly string[] }> = [];
 
@@ -211,6 +213,7 @@ describe("AgentSession concurrent prompt guard", () => {
 
 					if (userTexts.includes("Steer from extension")) {
 						sawSteeringMessage = true;
+						steeringSignal = options?.signal;
 						stream.push({ type: "start", partial: createAssistantMessage("") });
 						stream.push({ type: "done", reason: "stop", message: createAssistantMessage("Steered") });
 						return;
@@ -286,6 +289,7 @@ describe("AgentSession concurrent prompt guard", () => {
 		await firstPrompt.catch(() => {});
 
 		expect(sawSteeringMessage).toBe(true);
+		expect(steeringSignal?.aborted).toBe(false);
 	});
 
 	it("should allow prompt() after previous completes", async () => {
