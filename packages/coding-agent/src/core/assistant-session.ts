@@ -61,7 +61,6 @@ export class AssistantSession {
 	private readonly agent: Agent;
 	private readonly retry: SessionRetry;
 	readonly handoff: Handoff;
-	private readonly arrivals = new Set<AgentMessage>();
 	private contextReady = false;
 	private forgottenSeen = new Set<string>();
 	private forgettingRevision?: number;
@@ -185,10 +184,9 @@ export class AssistantSession {
 	}
 
 	/** Work results and reminders are not drafts; taking drafts back must never lose them. */
-	arrive(message: AgentMessage, wokenBy: string): void {
+	arrive(message: AgentMessage, wokenBy: string, delivery: "steer" | "followUp" = "steer"): void {
 		if (this.running) {
-			this.arrivals.add(message);
-			this.agent.steer(message);
+			this.enqueue(message, delivery);
 			return;
 		}
 		if (this.model) {
@@ -199,11 +197,8 @@ export class AssistantSession {
 	}
 
 	clearQueue(): void {
-		this.agent.clearAllQueues();
-		if (this.arrivals.size > 0) {
-			this.invalidateContext();
-			for (const message of this.arrivals) this.recordUnanswered(message);
-		}
+		// Leave accepted mail in the loop, not between a tool call and its result.
+		this.agent.takeQueuedMessages((message) => message.role === "user");
 	}
 
 	private recordUnanswered(message: AgentMessage): void {
@@ -243,6 +238,14 @@ export class AssistantSession {
 
 	private settled(error?: string): void {
 		const aborted = this.stopRequested;
+		if (aborted || error !== undefined) {
+			// The last tool has settled. Save unread mail without starting another request.
+			const mail = this.agent.takeQueuedMessages((message) => message.role !== "user");
+			if (mail.length > 0) {
+				this.invalidateContext();
+				for (const message of mail) this.recordUnanswered(message);
+			}
+		}
 		this.running = undefined;
 		this.stopRequested = false;
 		this.retry.end(false, error);
@@ -291,7 +294,10 @@ export class AssistantSession {
 				}
 			} else if (last?.role === "assistant" && last.stopReason === "error") this.retry.end(false, last.errorMessage);
 			else this.retry.end(true);
-			if (!this.agent.hasQueuedMessages()) break;
+			// An ordinary abort can leave draft input to run next. Mail alone must not
+			// undo the stop, including after the owner took all drafts back.
+			if (!this.agent.hasQueuedMessages(this.stopRequested ? (message) => message.role === "user" : undefined))
+				break;
 			this.stopRequested = false;
 			await this.agent.continue();
 		}
@@ -307,7 +313,6 @@ export class AssistantSession {
 
 	private observe(event: AgentEvent): void {
 		if (event.type === "message_end") {
-			this.arrivals.delete(event.message);
 			if (event.message.role !== "system") appendSessionMessage(this.session, event.message);
 		}
 		this.options.onEvent(event);

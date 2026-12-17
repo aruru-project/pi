@@ -158,8 +158,8 @@ class PendingMessageQueue {
 		this.messages.push(message);
 	}
 
-	hasItems(): boolean {
-		return this.messages.length > 0;
+	hasItems(select?: (message: AgentMessage) => boolean): boolean {
+		return select ? this.messages.some(select) : this.messages.length > 0;
 	}
 
 	peek(): AgentMessage[] {
@@ -172,6 +172,16 @@ class PendingMessageQueue {
 		const drained = this.peek();
 		this.messages = this.messages.slice(drained.length);
 		return drained;
+	}
+
+	take(select: (message: AgentMessage) => boolean): AgentMessage[] {
+		const taken: AgentMessage[] = [];
+		this.messages = this.messages.filter((message) => {
+			if (!select(message)) return true;
+			taken.push(message);
+			return false;
+		});
+		return taken;
 	}
 
 	clear(): void {
@@ -330,9 +340,14 @@ export class Agent {
 		this.clearFollowUpQueue();
 	}
 
+	/** Remove only the selected inputs, leaving the others in their original queues and order. */
+	takeQueuedMessages(select: (message: AgentMessage) => boolean): AgentMessage[] {
+		return [...this.steeringQueue.take(select), ...this.followUpQueue.take(select)];
+	}
+
 	/** Returns true when either queue still contains pending messages. */
-	hasQueuedMessages(): boolean {
-		return this.steeringQueue.hasItems() || this.followUpQueue.hasItems();
+	hasQueuedMessages(select?: (message: AgentMessage) => boolean): boolean {
+		return this.steeringQueue.hasItems(select) || this.followUpQueue.hasItems(select);
 	}
 
 	/** Preview the messages selected for the next turn without consuming them. */
