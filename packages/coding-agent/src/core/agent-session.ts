@@ -17,6 +17,7 @@ import { readFileSync } from "node:fs";
 import { basename, dirname } from "node:path";
 import {
 	type Agent,
+	type AgentContext,
 	type AgentEvent,
 	type AgentMessage,
 	type AgentState,
@@ -107,7 +108,7 @@ import {
 } from "./extensions/index.ts";
 import { type BeforeAgentStartTrigger, emitSessionShutdownEvent } from "./extensions/runner.ts";
 import { createToolNameMatcher, isMcpToolName } from "./mcp-servers.ts";
-import { type BashExecutionMessage, type CustomMessage, convertToLlm } from "./messages.ts";
+import { type BashExecutionMessage, type CustomMessage, convertToLlm, isWorkInput } from "./messages.ts";
 import { ModelRegistry } from "./model-registry.ts";
 import type { ModelRuntime } from "./model-runtime.ts";
 import { NestedToolCallRunner } from "./nested-tool-calls.ts";
@@ -396,12 +397,7 @@ export function resolveTreeNavigationTarget(entry: SessionEntry): TreeNavigation
 	}
 	if (entry.type === "custom_message") {
 		// Incoming Work messages are conversation history, never an editable user draft.
-		if (
-			entry.customType === "dock-work-message" ||
-			entry.customType === "dock-tools-watch" ||
-			entry.customType === "dock-work-wake"
-		)
-			return { newLeafId: entry.id };
+		if (isWorkInput(entry.customType) || entry.customType === "dock-work-wake") return { newLeafId: entry.id };
 		return { newLeafId: entry.parentId, editorText: contentText(entry.content, "") };
 	}
 	return { newLeafId: entry.id };
@@ -432,6 +428,13 @@ export class AgentSession {
 	readonly sessionManager: SessionManager;
 	readonly persistent: PersistentSession;
 	readonly settingsManager: SettingsManager;
+
+	/**
+	 * Synchronous inbox hand-off after any compaction, immediately before each
+	 * conversational request. Each append writes the session before returning.
+	 * These inputs never enter the user's queue or initiate another turn.
+	 */
+	beforeInference?: (append: (message: Omit<CustomMessage, "role" | "timestamp">) => void) => void;
 
 	private _scopedModels: Array<{ model: Model<any>; thinkingLevel?: ThinkingLevel }>;
 
@@ -804,6 +807,27 @@ export class AgentSession {
 		return this.sessionManager.buildSessionProjection().messages;
 	}
 
+	private _withIncomingMessages(context: AgentContext, signal?: AbortSignal): AgentContext {
+		if (!this.beforeInference || signal?.aborted) return context;
+		const incoming: CustomMessage[] = [];
+		this.beforeInference((input) => {
+			const message: CustomMessage = { ...input, role: "custom", timestamp: Date.now() };
+			const id = appendSessionMessage(this.sessionManager, message);
+			if (id) this._entryIdsByMessage.set(message, id);
+			incoming.push(message);
+		});
+		if (!incoming.length) return context;
+		// Keep a request-local context (including previous hooks) and the live
+		// transcript in step. Do not re-project the entire session per envelope.
+		const messages = context.messages.concat(incoming);
+		this.agent.state.messages.push(...incoming);
+		for (const message of incoming) {
+			this._emit({ type: "message_start", message });
+			this._emit({ type: "message_end", message });
+		}
+		return { ...context, messages };
+	}
+
 	private _installAgentRequestProjection(): void {
 		const previousPrepareRequest = this.agent.prepareRequest;
 		this.agent.prepareRequest = async (request, signal) => {
@@ -832,7 +856,9 @@ export class AgentSession {
 			let { previous, context, projection } = await prepare();
 			const model = previous?.model ?? this.agent.state.model;
 			const thinkingLevel = previous?.thinkingLevel ?? this.agent.state.thinkingLevel;
-			if (!isVirtualModel(model)) return { ...previous, context, model, thinkingLevel };
+			if (!isVirtualModel(model)) {
+				return { ...previous, context: this._withIncomingMessages(context, signal), model, thinkingLevel };
+			}
 
 			// The selection stays in agent state; only this request uses the routed model. A routing
 			// failure rejects, which ends the run with an error response. Only messages the user wrote
@@ -860,7 +886,12 @@ export class AgentSession {
 				await this._runAutoCompaction("threshold", false);
 				({ previous, context } = await prepare());
 			}
-			return { ...previous, context, model: route.model, thinkingLevel: route.thinkingLevel };
+			return {
+				...previous,
+				context: this._withIncomingMessages(context, signal),
+				model: route.model,
+				thinkingLevel: route.thinkingLevel,
+			};
 		};
 	}
 

@@ -687,6 +687,35 @@ it("compaction summarizes the ordinary conversation and the next request gets a 
 	expect(text(next).match(/<persistent_mode>/g)).toHaveLength(1);
 });
 
+it("delivers the full unanswered batch after compaction, even with one-at-a-time steering", async () => {
+	settings = SettingsManager.inMemory({ compaction: { keepRecentTokens: 1 } });
+	const session = await coding();
+	const mail = (content: string) => ({
+		customType: "dock-work-message",
+		content,
+		display: true,
+		details: { from: { id: "sender", relation: "parent" }, recipient: "worker" },
+	});
+	await session.prompt("Earlier work");
+	// After Stop, received mail stays readable, but no request has answered it.
+	for (const item of ["QUESTION_A", "QUESTION_B"]) {
+		await session.sendCustomMessage(mail(item), { triggerTurn: false });
+	}
+	const inbox = ["QUESTION_C", "QUESTION_D"];
+	session.beforeInference = (append) => {
+		for (const item of inbox.splice(0)) append(mail(item));
+	};
+	await session.compact();
+	await session.prompt("Continue");
+	expect(text(requests.at(-1)!).match(/QUESTION_./g)).toEqual([
+		"QUESTION_A",
+		"QUESTION_B",
+		"QUESTION_C",
+		"QUESTION_D",
+	]);
+	expect(session.sessionManager.getBranch().filter((entry) => entry.type === "custom_message")).toHaveLength(4);
+});
+
 it("the resident assistant can wake on a Work arrival and turn off during a wait", async () => {
 	const session = new AssistantSession({
 		sessionManager: SessionManager.inMemory(dir),

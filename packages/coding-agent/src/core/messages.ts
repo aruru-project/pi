@@ -54,6 +54,11 @@ export interface CustomMessage<T = unknown> {
 	timestamp: number;
 }
 
+/** Dock input goes to the model as context, never to the owner's draft editor. */
+export function isWorkInput(customType: string): boolean {
+	return customType === "dock-work-message" || customType === "dock-tools-watch";
+}
+
 export interface BranchSummaryMessage {
 	role: "branchSummary";
 	summary: string;

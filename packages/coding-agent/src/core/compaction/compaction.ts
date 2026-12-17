@@ -24,7 +24,7 @@ import type {
 	Usage,
 } from "@earendil-works/pi-ai/compat";
 import { completeSimple } from "@earendil-works/pi-ai/compat";
-import { convertToLlm } from "../messages.ts";
+import { convertToLlm, isWorkInput } from "../messages.ts";
 import {
 	buildSessionProjection,
 	type CompactionEntry,
@@ -843,6 +843,17 @@ function findProjectedCutPoint(
 			(entry) => entry.sourceEntry.type !== "compaction" && (!isIntrinsicallyVisible(entry) || isOmitted(entry)),
 		);
 	if (isRecoveryOmissionSuffix) cutIndex++;
+
+	// Stop can leave several accepted reports in history before a model has seen
+	// any of them. Keep that tail together even if only the last report fits the
+	// ordinary retention preference. Omitted messages stay omitted.
+	for (let i = endIndex - 1; i >= startIndex; i--) {
+		const messages = entries[i].messages;
+		if (messages.some((message) => message.role === "assistant")) break;
+		if (i < cutIndex && messages.some((message) => message.role === "custom" && isWorkInput(message.customType))) {
+			cutIndex = i;
+		}
+	}
 
 	while (cutIndex > startIndex) {
 		const previous = entries[cutIndex - 1];
