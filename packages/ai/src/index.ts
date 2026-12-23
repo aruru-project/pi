@@ -23,7 +23,13 @@ export * from "./auth/credential-store.ts";
 export * from "./auth/helpers.ts";
 export * from "./auth/types.ts";
 export * from "./cache-warming.ts";
-export { getCodexCapabilities, toolCallLabel } from "./codex-capabilities.ts";
+export {
+	type CodexRoute,
+	canRouteCodexInputs,
+	getCodexCapabilities,
+	resolveCodexUrl,
+	toolCallLabel,
+} from "./codex-capabilities.ts";
 export type {
 	OAuthAuthInfo,
 	OAuthDeviceCodeInfo,

@@ -21,9 +21,9 @@ export interface PersistentStatus {
 	waitingUntil?: string;
 }
 
-type Selection = Pick<Model<Api>, "provider" | "id" | "api" | "baseUrl" | "extensionStream">;
+type Selection = Pick<Model<Api>, "provider" | "id" | "api" | "baseUrl" | "extensionStream" | "codexInputs">;
 
-/** Only expose the mode for a verified model and transport, never by a model's display name. */
+/** The picker and the session both use the inputs resolved for this route. */
 export function getPersistentCapability(model: Selection | undefined): { overridesThinking: boolean } | undefined {
 	return getCodexCapabilities(model)?.persistent;
 }
@@ -39,7 +39,7 @@ const SLEEP = Type.Object(
 
 const instructions = `<persistent_mode>
 Be extremely persistent in pursuing the user's goal. Seek out useful follow-up work, challenge assumptions, try alternatives when blocked, and improve and verify the result end to end. Keep track of all outstanding requests. Respond promptly to new input and honor changes of direction, pauses and cancellation.
-Follow long-running operations through completion and investigate failures. Give concise progress updates while useful work remains. A final answer ends this turn. If waiting on an external event is the only useful next step, say what you are waiting for and use clock.sleep between proportionate checks. Do not create automations to keep this turn alive.
+Follow long-running operations through completion and investigate failures. Keep routine progress updates in the current conversation. Follow your role's reporting rules for messages to others. A final answer ends this turn. If waiting on an external event is the only useful next step, say what you are waiting for and use clock.sleep between proportionate checks. Do not create automations to keep this turn alive.
 The 24-hour budget refreshes every 12 hours while work continues. Do not rush as a deadline approaches or fill time with unrelated tasks. Respect the user's time limits, stopping conditions, permissions, costs and approval requirements. Ask when a decision or approval is needed rather than sleeping for it.
 </persistent_mode>`;
 const budgetInstructions = `<developer_instructions>Use the available time to deliver the best result you can. Before ending, ask what you would do if the user replied “keep going.” If that would meaningfully improve, complete, or verify the requested outcome within scope, do it now and reassess. Use clock.curr_time to check UTC after long periods of thinking.</developer_instructions>`;
@@ -111,7 +111,7 @@ export class PersistentSession {
 
 	private streamModel<T extends Selection>(model: T): T {
 		const runtime = runtimeStreamFunctions.get(this.agent.streamFunction);
-		return runtime ? runtime.streamModel(model) : { ...model, extensionStream: true };
+		return runtime ? runtime.streamModel(model) : { ...model, extensionStream: true, codexInputs: undefined };
 	}
 
 	private installRequests(): void {
@@ -137,7 +137,15 @@ export class PersistentSession {
 			// Don't replay historical configuration_update efforts or save the ordinary
 			// preference as the provider effort actually used for this response.
 			const requestModel = { ...selected, compat: { ...selected.compat, supportsMidConvoEffort: false } };
-			requestRouteChecks.set(requestModel, assertRoute);
+			let prepared = false;
+			requestRouteChecks.set(requestModel, {
+				checkRoute: assertRoute,
+				checkPayload: () => {
+					if (prepared) return;
+					if (active === this.active) this.set(false);
+					throw new Error("模型扩展没有应用持续模式设置，已关闭。请检查扩展或改用兼容的通道。");
+				},
+			});
 			const transform = previous?.onPayload ?? agent.onPayload;
 			return {
 				...update,
@@ -154,6 +162,7 @@ export class PersistentSession {
 					let rendered: ReturnType<PersistentWindow["request"]>;
 					try {
 						rendered = active.request(body, model);
+						prepared = true;
 					} catch (error) {
 						if (active === this.active) this.set(false);
 						throw error;

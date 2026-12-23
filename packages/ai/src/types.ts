@@ -900,6 +900,12 @@ export interface BaseModel<TApi extends string> {
 	label?: string;
 }
 
+/** The inputs the caller has enabled for this Responses route. Neither implies the other. */
+export interface CodexInputs {
+	persistent: boolean;
+	agentMessage: boolean;
+}
+
 /** Chat model: usable with `stream()` and friends. */
 export interface Model<TApi extends Api> extends BaseModel<TApi> {
 	/**
@@ -910,6 +916,8 @@ export interface Model<TApi extends Api> extends BaseModel<TApi> {
 	type?: "chat";
 	/** An extension handles this model's requests instead of the built-in transport. */
 	extensionStream?: true;
+	/** Effective for the selected transport; not inferred from the remote model catalog. */
+	codexInputs?: CodexInputs;
 	reasoning: boolean;
 	/**
 	 * Maps pi thinking levels to provider/model-specific values.

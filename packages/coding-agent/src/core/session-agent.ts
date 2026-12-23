@@ -9,7 +9,13 @@ import {
 	type AgentOptions,
 	type StreamFn,
 } from "@earendil-works/pi-agent-core";
-import type { Api, ClientIdentity, Model, ModelsSimpleStreamOptions } from "@earendil-works/pi-ai";
+import {
+	type Api,
+	type ClientIdentity,
+	lazyStream,
+	type Model,
+	type ModelsSimpleStreamOptions,
+} from "@earendil-works/pi-ai";
 import type { CacheWarmer } from "./cache-warmer.ts";
 import { getClientIdentity } from "./client-identity.ts";
 import type { ExtensionRunner } from "./extensions/index.ts";
@@ -25,7 +31,13 @@ import type { SettingsManager } from "./settings-manager.ts";
 export const runtimeStreamFunctions = new WeakMap<StreamFn, ModelRuntime>();
 
 /** Scoped to the exact request prepared for one inference, never a summary or a later selection. */
-export const requestRouteChecks = new WeakMap<Model<Api>, (model: Model<Api>) => void>();
+export const requestRouteChecks = new WeakMap<
+	Model<Api>,
+	{
+		checkRoute(model: Model<Api>): void;
+		checkPayload(): void;
+	}
+>();
 
 export interface SessionServices {
 	sessionManager: SessionManager;
@@ -137,10 +149,23 @@ export function createSessionAgent(options: SessionAgentOptions): Agent {
 				if (options.onPayload !== agent.onPayload) coding.cacheWarmer.cancel();
 				else coding.cacheWarmer.start({ model, context, options: requestOptions }, cacheContextIsCurrent(model));
 			}
-			// A context hook can replace the provider after prepareRequest. A custom
-			// stream is not required to run onPayload, so check before handing it the request.
-			requestRouteChecks.get(model)?.(modelRuntime.streamModel(model));
-			return modelRuntime.streamSimple(model, context, requestOptions);
+			// A context hook can replace the provider after prepareRequest. Check
+			// before dispatch, and don't accept a tool call or a successful result
+			// from a custom transport that bypassed the per-request payload hook.
+			const checks = requestRouteChecks.get(model);
+			if (!checks) return modelRuntime.streamSimple(model, context, requestOptions);
+			const route = modelRuntime.streamModel(model);
+			checks.checkRoute(route);
+			const stream = modelRuntime.streamSimple(model, context, requestOptions);
+			if (!route.extensionStream) return stream;
+			const { checkPayload } = checks;
+			async function* checked() {
+				for await (const event of stream) {
+					if (event.type === "done") checkPayload();
+					yield event;
+				}
+			}
+			return lazyStream(model, async () => checked(), undefined, options?.signal);
 		},
 		onPayload: transformProviderPayload,
 		onResponse: handleProviderResponse,

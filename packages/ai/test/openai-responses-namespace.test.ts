@@ -120,13 +120,14 @@ describe("OpenAI Responses terminal messages", () => {
 });
 
 describe("OpenAI Responses agent mail", () => {
-	it("delivers native mail on direct Codex and keeps attributed text for subscription sharing", () => {
-		const direct: Model<"openai-codex-responses"> = {
+	it("uses native mail only when declared, independently of Persistent and the channel name", () => {
+		const relay: Model<"openai-codex-responses"> = {
 			...model,
-			provider: "openai-codex",
+			provider: "new-channel",
 			api: "openai-codex-responses",
-			id: "gpt-6.3-astra",
-			baseUrl: "https://chatgpt.com/backend-api",
+			id: "future-model",
+			baseUrl: "https://relay.invalid/backend-api",
+			codexInputs: { persistent: false, agentMessage: true },
 		};
 		const text = "Report from reviewer: OK";
 		const context = normalizeContext({
@@ -136,19 +137,16 @@ describe("OpenAI Responses agent mail", () => {
 			],
 		});
 		const content = [{ type: "input_text", text }];
-		expect(convertResponsesMessages(direct, context, new Set())).toEqual([
+		expect(convertResponsesMessages(relay, context, new Set())).toEqual([
 			{ type: "agent_message", author: "/root/a", recipient: "/root/b", content },
 			{ role: "user", content },
 		]);
-		const relay = { ...direct, baseUrl: "https://relay.invalid/backend-api" };
-		expect(convertResponsesMessages(relay, context, new Set())).toEqual([
-			{ role: "user", content },
-			{ role: "user", content },
-		]);
-		expect(convertResponsesMessages({ ...direct, provider: "openai-sub" }, context, new Set())).toEqual([
-			{ role: "user", content },
-			{ role: "user", content },
-		]);
+		for (const codexInputs of [undefined, { persistent: true, agentMessage: false }]) {
+			expect(convertResponsesMessages({ ...relay, codexInputs }, context, new Set())).toEqual([
+				{ role: "user", content },
+				{ role: "user", content },
+			]);
+		}
 	});
 });
 

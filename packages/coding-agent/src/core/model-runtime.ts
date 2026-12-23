@@ -16,10 +16,13 @@ import {
 	type ClassifierModel,
 	type ClassifierOptions,
 	type ClassifierResult,
+	type CodexInputs,
+	type CodexRoute,
 	type Context,
 	type Credential,
 	type CredentialInfo,
 	type CredentialStore,
+	canRouteCodexInputs,
 	clampThinkingLevel,
 	createModels,
 	type DeferredCancelOptions,
@@ -133,6 +136,8 @@ export interface CreateModelRuntimeOptions {
 	 * the models store options are then unused; the runtime asks the owner on every refresh.
 	 */
 	owner?: ModelRuntimeOwner;
+	/** Resolve optional Responses inputs on catalog, selection and authenticated request routes. */
+	resolveCodexInputs?: (route: CodexRoute) => CodexInputs | undefined;
 }
 
 export interface ModelRuntimeAuthOverrides extends AuthOperationOptions {
@@ -180,15 +185,9 @@ function mergeHeaders(
 	return merged;
 }
 
-type StreamSelection = Pick<Model<Api>, "api" | "provider" | "extensionStream">;
+type StreamSelection = CodexRoute & Pick<Model<Api>, "codexInputs">;
 
 type ExtensionTransport = "replacement" | ProviderConfigInput | undefined;
-
-function withStreamSource<T extends StreamSelection>(model: T, transport: ExtensionTransport): T {
-	const custom = transport === "replacement" || !!extensionStreamFor(model.api, transport);
-	if (custom === !!model.extensionStream) return model;
-	return { ...model, extensionStream: custom ? true : undefined };
-}
 
 /** Configured pi-ai Models collection used by coding-agent and SDK consumers. */
 export class ModelRuntime implements Models {
@@ -203,6 +202,7 @@ export class ModelRuntime implements Models {
 	private readonly compositionErrors = new Map<string, string>();
 	private readonly modelsPath: string | undefined;
 	private readonly modelNetworkEnabled: boolean;
+	private readonly resolveCodexInputs: CreateModelRuntimeOptions["resolveCodexInputs"];
 	private config: ModelConfig;
 	private snapshot: ModelRuntimeSnapshot = {
 		all: [],
@@ -230,7 +230,9 @@ export class ModelRuntime implements Models {
 		providers: readonly Provider[],
 		modelNetworkEnabled: boolean,
 		owner: ModelRuntimeOwner | undefined,
+		resolveCodexInputs: CreateModelRuntimeOptions["resolveCodexInputs"],
 	) {
+		this.resolveCodexInputs = resolveCodexInputs;
 		this.credentials = credentials;
 		this.config = config;
 		this.modelsPath = modelsPath;
@@ -299,6 +301,7 @@ export class ModelRuntime implements Models {
 			// The owner refreshes catalogs from the network and stores them for this runtime.
 			!owner && process.env.PI_OFFLINE === undefined,
 			owner,
+			options.resolveCodexInputs,
 		);
 		runtime.configureRadiusProviders();
 		runtime.rebuildProviders();
@@ -350,7 +353,6 @@ export class ModelRuntime implements Models {
 
 	/** Native replacements own every API; an overlay only intercepts its registered API. */
 	private extensionTransport(providerId: string): ExtensionTransport {
-		if (!this.defaultBuiltins.has(providerId)) return undefined;
 		if (
 			this.nativeExtensionProviders.has(providerId) ||
 			this.builtins.get(providerId) !== this.defaultBuiltins.get(providerId)
@@ -363,33 +365,24 @@ export class ModelRuntime implements Models {
 
 	/** Re-evaluate old selections after a provider registration, removal, or refresh. */
 	streamModel<T extends StreamSelection>(model: T): T {
-		return withStreamSource(model, this.extensionTransport(model.provider));
+		return this.projectRoute(model, this.extensionTransport(model.provider));
+	}
+
+	private projectRoute<T extends StreamSelection>(model: T, transport: ExtensionTransport): T {
+		if (!this.resolveCodexInputs && !model.codexInputs) return model;
+		const custom = transport === "replacement" || !!extensionStreamFor(model.api, transport);
+		const route =
+			custom === !!model.extensionStream
+				? model
+				: { ...model, extensionStream: custom ? (true as const) : undefined };
+		const inputs = canRouteCodexInputs(route) ? this.resolveCodexInputs?.(route) : undefined;
+		if (inputs === route.codexInputs) return route;
+		return { ...route, codexInputs: inputs };
 	}
 
 	/** Returns the provider without virtual models, or undefined when only virtual models define it. */
 	private recomposeProvider(providerId: string): Provider | undefined {
-		let provider = this.composeProvider(providerId);
-		const transport = this.extensionTransport(providerId);
-		if (provider && transport) {
-			const original = provider;
-			const project = <T extends StreamSelection>(model: T) => withStreamSource(model, transport);
-			const projectAny = (model: AnyModel) => (isModelType(model, "chat") ? project(model) : model);
-			// Keep the same provider, URL and API for ordinary requests. Record who will
-			// actually handle the call both in the catalog and on explicit SDK models.
-			provider = {
-				...original,
-				getModels: () => original.getModels().map(project),
-				getAllModels: () => (original.getAllModels?.() ?? original.getModels()).map(projectAny),
-				filterModels:
-					original.filterModels &&
-					((models, credential) => original.filterModels!(models, credential).map(project)),
-				filterAllModels:
-					original.filterAllModels &&
-					((models, credential) => original.filterAllModels!(models, credential).map(projectAny)),
-				stream: (model, context, options) => original.stream(project(model), context, options),
-				streamSimple: (model, context, options) => original.streamSimple(project(model), context, options),
-			};
-		}
+		const provider = this.composeProvider(providerId);
 		const virtualModels = [...(this.virtualModels.get(providerId)?.values() ?? [])].map((entry) => entry.model);
 		if (virtualModels.length > 0) this.models.setProvider(withVirtualModels(providerId, provider, virtualModels));
 		else if (provider) this.models.setProvider(provider);
@@ -554,16 +547,28 @@ export class ModelRuntime implements Models {
 		return this.models.getProvider(providerId);
 	}
 
+	// Keep providers intact, including a native extension's object identity and
+	// auth methods. Resolve input preferences on chat models as they leave the
+	// runtime, not when the provider registered or availability last refreshed.
+	private catalogModel<T extends AnyModel>(model: T): T {
+		return isModelType(model, "chat") && !isVirtualModel(model) ? this.streamModel(model) : model;
+	}
+
+	private catalogModels<T extends AnyModel>(models: readonly T[]): readonly T[] {
+		return this.resolveCodexInputs ? models.map((model) => this.catalogModel(model)) : models;
+	}
+
 	getModels(providerId?: string): readonly Model<Api>[] {
-		return this.models.getModels(providerId);
+		return this.catalogModels(this.models.getModels(providerId));
 	}
 
 	getModel(providerId: string, modelId: string): Model<Api> | undefined {
-		return this.models.getModel(providerId, modelId);
+		const model = this.models.getModel(providerId, modelId);
+		return model && this.catalogModel(model);
 	}
 
 	getModelsOfType<TType extends ModelType>(type: TType, providerId?: string): readonly ModelTypeMap[TType][] {
-		return this.models.getModelsOfType(type, providerId);
+		return this.catalogModels(this.models.getModelsOfType(type, providerId));
 	}
 
 	getModelOfType<TType extends ModelType>(
@@ -571,11 +576,12 @@ export class ModelRuntime implements Models {
 		providerId: string,
 		modelId: string,
 	): ModelTypeMap[TType] | undefined {
-		return this.models.getModelOfType(type, providerId, modelId);
+		const model = this.models.getModelOfType(type, providerId, modelId);
+		return model && this.catalogModel(model);
 	}
 
 	getAllModels(providerId?: string): readonly AnyModel[] {
-		return this.models.getAllModels(providerId);
+		return this.catalogModels(this.models.getAllModels(providerId));
 	}
 
 	getAvailableOfType<TType extends ModelType>(
@@ -583,11 +589,11 @@ export class ModelRuntime implements Models {
 		providerId?: string,
 		options?: AuthOperationOptions,
 	): Promise<readonly ModelTypeMap[TType][]> {
-		return this.auth.getAvailableOfType(type, providerId, options);
+		return this.auth.getAvailableOfType(type, providerId, options).then((models) => this.catalogModels(models));
 	}
 
 	getAllAvailable(providerId?: string, options?: AuthOperationOptions): Promise<readonly AnyModel[]> {
-		return this.auth.getAllAvailable(providerId, options);
+		return this.auth.getAllAvailable(providerId, options).then((models) => this.catalogModels(models));
 	}
 
 	async checkAuth(providerId: string, options?: AuthOperationOptions): Promise<AuthCheck | undefined> {
@@ -600,7 +606,7 @@ export class ModelRuntime implements Models {
 			try {
 				const available = await this.auth.getAvailable(providerId, options);
 				if (errorSeq === this.availabilityErrorSeq) this.availabilityError = undefined;
-				return available;
+				return this.catalogModels(available);
 			} catch (error) {
 				if (errorSeq === this.availabilityErrorSeq && !options?.signal?.aborted) {
 					this.availabilityError = error instanceof Error ? error.message : String(error);
@@ -609,11 +615,11 @@ export class ModelRuntime implements Models {
 			}
 		}
 		await this.queueAvailabilityRefresh(options?.signal);
-		return this.snapshot.available;
+		return this.getAvailableSnapshot();
 	}
 
 	getAvailableSnapshot(): readonly Model<Api>[] {
-		return this.snapshot.available;
+		return this.catalogModels(this.snapshot.available);
 	}
 
 	getError(): string | undefined {
@@ -822,6 +828,7 @@ export class ModelRuntime implements Models {
 	}> {
 		const provider = this.models.getProvider(model.provider);
 		if (!provider) throw new ModelsError("provider", `Unknown provider: ${model.provider}`);
+		const transport = this.extensionTransport(model.provider);
 		const resolution = await this.getAuth(model, {
 			apiKey: options?.apiKey,
 			env: options?.env,
@@ -847,7 +854,9 @@ export class ModelRuntime implements Models {
 				: undefined;
 		return {
 			provider,
-			model: requestModel,
+			// Authentication may have replaced the endpoint. Check the transport
+			// captured with this provider, not a later extension registration.
+			model: isModelType(requestModel, "chat") ? this.projectRoute(requestModel, transport) : requestModel,
 			options: {
 				...providerOptions,
 				apiKey: providerOptions.apiKey ?? resolution.auth.apiKey,
@@ -1236,7 +1245,7 @@ export class ModelRuntime implements Models {
 
 	/** A catalog chat model that is not virtual. */
 	getPhysicalModel(providerId: string, modelId: string): Model<Api> | undefined {
-		const model = this.models.getModel(providerId, modelId);
+		const model = this.getModel(providerId, modelId);
 		return model && !isVirtualModel(model) ? model : undefined;
 	}
 }

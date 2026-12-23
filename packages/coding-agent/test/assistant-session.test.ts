@@ -129,6 +129,7 @@ beforeEach(async () => {
 		}),
 		modelsPath: null,
 		allowModelNetwork: false,
+		resolveCodexInputs: () => ({ persistent: true, agentMessage: true }),
 	});
 	model = undefined;
 	history = SessionManager.inMemory(tmpdir());

@@ -131,6 +131,20 @@ beforeEach(async () => {
 		}),
 		modelsPath: null,
 		allowModelNetwork: false,
+		resolveCodexInputs: (route) => {
+			if (route.provider === "new-channel" && route.id === "future-model") {
+				return { persistent: true, agentMessage: false };
+			}
+			if (
+				route.provider === model.provider &&
+				route.id === model.id &&
+				route.baseUrl === model.baseUrl &&
+				!route.extensionStream
+			) {
+				return { persistent: true, agentMessage: true };
+			}
+			return undefined;
+		},
 	});
 	settings = SettingsManager.inMemory({ cacheWarming: "idle", retry: { enabled: false } });
 });
@@ -274,6 +288,49 @@ it("restores the switch before any prompt, not in a copied conversation or after
 	expect(restored.persistent.status?.enabled).toBe(false);
 	expect((await coding(SessionManager.open(file, dir))).persistent.status?.enabled).toBe(false);
 	expect(getPersistentCapability({ ...model, provider: "another" })).toBeUndefined();
+});
+
+async function relaySession(skipPayload = false) {
+	const transport = runtime.getProvider(model.provider)!;
+	const relay = { ...model, id: "future-model", provider: "new-channel", baseUrl: "https://relay.invalid" };
+	runtime.registerProvider(relay.provider, {
+		api: relay.api,
+		apiKey: (await runtime.getAuth(model))!.auth.apiKey,
+		baseUrl: relay.baseUrl,
+		models: [relay],
+		streamSimple: (selected, context, options) =>
+			transport.streamSimple(selected, context, skipPayload ? { ...options, onPayload: undefined } : options),
+	});
+	const session = await coding();
+	await session.setModel(runtime.getModel(relay.provider, relay.id)!);
+	session.persistent.set(true);
+	return session;
+}
+
+it("an explicitly configured extension channel can run a new model with clock but text mail", async () => {
+	const session = await relaySession();
+	replies.push("curr_time");
+	await session.sendCustomMessage(
+		{
+			customType: "dock-work-message",
+			display: true,
+			content: "Relay mail",
+			details: { from: { id: "peer", relation: "peer" }, recipient: "owner" },
+		},
+		{ triggerTurn: true },
+	);
+	expect(text(requests[0])).toContain("Relay mail");
+	expect(requests[0].input.some((item) => item.type === "agent_message")).toBe(false);
+	expect(requests[0].reasoning).toEqual({ effort: "disabled" });
+	expect(requests[1].input[0].output).toContain("UTC");
+	expect(session.getLastAssistantText()).toBe("Finished");
+});
+
+it("a configured extension that bypasses the request hook cannot silently run in ordinary mode", async () => {
+	const session = await relaySession(true);
+	await session.prompt("Watch this");
+	expect(session.persistent.status?.enabled).toBe(false);
+	expect(session.messages.at(-1)).toMatchObject({ stopReason: "error" });
 });
 
 it("a custom stream taking over the Codex API keeps ordinary replies but loses private Codex inputs", async () => {

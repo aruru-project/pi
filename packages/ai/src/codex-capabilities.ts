@@ -15,15 +15,24 @@ export function toolCallLabel(call: Pick<ToolCall, "name" | "namespace">): strin
 	return call.namespace === "clock" ? `clock.${call.name}` : call.name;
 }
 
-/**
- * Extra inputs verified on the direct Codex subscription, not implied by the model
- * name or the use of the Responses API. Subscription sharing rejects agent_message.
- */
+export type CodexRoute = Pick<Model<Api>, "provider" | "api" | "id" | "baseUrl" | "extensionStream">;
+
+/** Built-in transports using the Responses serializer. Extensions can supply their own adapter. */
+export function canRouteCodexInputs(model: Pick<CodexRoute, "api" | "extensionStream">): boolean {
+	return (
+		model.api === "openai-codex-responses" ||
+		model.api === "openai-responses" ||
+		model.api === "azure-openai-responses" ||
+		model.extensionStream === true
+	);
+}
+
+/** Route selection belongs to the caller. Only the wire semantics are engine policy. */
 export function getCodexCapabilities(
-	model: Pick<Model<Api>, "provider" | "api" | "id" | "baseUrl" | "extensionStream"> | undefined,
+	model: Pick<Model<Api>, "api" | "extensionStream" | "codexInputs"> | undefined,
 ): { persistent?: { overridesThinking: boolean }; agentMessage?: boolean } | undefined {
-	if (model?.provider !== "openai-codex" || model.api !== "openai-codex-responses" || model.extensionStream)
-		return undefined;
-	if (model.id !== "gpt-6.3-astra" || resolveCodexUrl(model.baseUrl) !== resolveCodexUrl()) return undefined;
-	return { persistent: { overridesThinking: true }, agentMessage: true };
+	if (!model?.codexInputs || !canRouteCodexInputs(model)) return undefined;
+	const { persistent, agentMessage } = model.codexInputs;
+	if (!persistent && !agentMessage) return undefined;
+	return { ...(persistent ? { persistent: { overridesThinking: true } } : {}), agentMessage };
 }
